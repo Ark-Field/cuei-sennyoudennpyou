@@ -236,7 +236,7 @@ def extract_sub_id(sub_item):
 def has_existing_sub_values(rec_88, rec_89):
     """サブテーブルにすでに意味のある値が入っているか判定する"""
     check_keys_88 = ["field-88_2", "field-88_4", "field-88_8", "field-88_15"]
-    check_keys_89 = ["field-89_3", "field-89_4", "field-89_12"]
+    check_keys_89 = ["field-89_2", "field-89_3", "field-89_4", "field-89_12", "field-89_13"]
     if isinstance(rec_88, dict):
         for k in check_keys_88:
             v = rec_88.get(k)
@@ -453,15 +453,23 @@ def build_flat_data(records):
                 },
                 ["field-88_8", "field-89_12"]
             )
+            m_qty_val = int(safe_float(m_raw))
 
             # 納品部数（② field-88_4 納品予定値）
             nouhin_busu_str = str(rec_88.get("field-88_4", "") if isinstance(rec_88, dict) else "")
             if nouhin_busu_str.lower() in ["nan", "none"]:
                 nouhin_busu_str = ""
 
-            # 納品実数（手入力・確定値）と納品総数（納品実数 + 見本数 -> ③ field-89_3）
-            jitsusu_int = 0
-            m_qty_val = safe_float(m_raw)
+            # 納品実数（③ field-89_13）と請求数量／納品総数（③ field-89_3 = 実数 + 見本数）
+            raw_89_13 = rec_89.get("field-89_13") if isinstance(rec_89, dict) else None
+            raw_89_3 = rec_89.get("field-89_3") if isinstance(rec_89, dict) else None
+            if raw_89_13 is not None and str(raw_89_13).strip() not in ["", "None", "nan"]:
+                jitsusu_int = int(safe_float(raw_89_13))
+            elif raw_89_3 is not None and str(raw_89_3).strip() not in ["", "None", "nan"]:
+                jitsusu_int = max(0, int(safe_float(raw_89_3)) - m_qty_val)
+            else:
+                jitsusu_int = 0
+
             total_delivered = int(jitsusu_int + m_qty_val)
 
             haisha_val = str(rec_88.get("field-88_10", "") if isinstance(rec_88, dict) else "")
@@ -489,7 +497,7 @@ def build_flat_data(records):
                 "印刷部数": h_print_qty,
                 "受注数量": h_qty,
                 "納品部数": nouhin_busu_str,
-                "見本数": str(m_raw if m_raw is not None else ""),
+                "見本数": str(m_qty_val if m_raw is not None and str(m_raw).strip() != "" else 0),
                 "納品実数": jitsusu_int,
                 "納品総数": total_delivered,
                 "予定日": format_to_mmdd(rec_90.get("field-90_8") if isinstance(rec_90, dict) else None),
@@ -508,7 +516,7 @@ def build_flat_data(records):
     return flat
 
 def sync_total_delivered(df):
-    """画面上の 納品実数 + 見本数 から 納品総数 を自動算出して反映する"""
+    """画面上の 納品実数 + 見本数 から 納品総数（請求数量）を自動算出して反映する"""
     if df is None or df.empty:
         return df
     out = df.copy()
@@ -597,6 +605,7 @@ def save_group_to_pocket(group_df, original_rec, record_id):
     # 見本日（① field-54 にも書き込み）
     mihon_date_str = mmdd_to_api_str(first_row.get("見本日", ""))
     tanka_str = str(first_row.get("単価", "")).strip()
+    parent_title_str = str(first_row.get("書名", original_rec.get("field-13", "")) or "")
 
     record_payload = {
         "field-1": mmdd_to_api_str(first_row.get("受注日", "")),
@@ -662,14 +671,17 @@ def save_group_to_pocket(group_df, original_rec, record_id):
         )
     record_payload["field-88"] = sub88_list
 
-    # サブテーブル field-89（③請求書データ：既存サブテーブルIDを保持し、自動計算フィールドを除外して更新）
+    # サブテーブル field-89（③請求書データ：品名 field-89_2 / 実数 field-89_13 / 請求数量 field-89_3）
     orig_sub_89 = original_rec.get("field-89", [])
     sub89_list = []
     for _, row in calc_df.iterrows():
         sub_i = int(row["_sub_idx"])
         sub_id_89 = str(row.get("_id_89", "") or "")
-        total_val = int(row.get("納品総数", 0))
+        jitsusu_val = int(row.get("納品実数", 0))
+        mihon_val = int(safe_float(row.get("見本数", 0)))
+        seikyu_qty = int(jitsusu_val + mihon_val)
         row_tanka = str(row.get("単価", tanka_str)).strip()
+        row_hinmei = str(row.get("書名", parent_title_str) or parent_title_str)
 
         sub89_list.append(
             build_updated_sub_item(
@@ -677,9 +689,11 @@ def save_group_to_pocket(group_df, original_rec, record_id):
                 sub_i,
                 sub_id_89,
                 {
-                    "field-89_3": str(total_val),               # ③納品総数（納品実数+見本数）
-                    "field-89_4": row_tanka,                    # ③単価（field-5 と同時書き戻し）
-                    "field-89_12": str(row.get("見本数", "")), # ③見本数量
+                    "field-89_2": row_hinmei,               # ③品名（書き戻し）
+                    "field-89_13": str(jitsusu_val),        # ③実数
+                    "field-89_3": str(seikyu_qty),          # ③請求数量（実数+見本数）
+                    "field-89_4": row_tanka,                # ③単価
+                    "field-89_12": str(mihon_val),          # ③見本数量
                 },
                 drop_keys=INVALID_89_KEYS,
             )
@@ -698,6 +712,308 @@ def save_group_to_pocket(group_df, original_rec, record_id):
         return res.status_code in [200, 204], res.text
     except Exception as ex:
         return False, str(ex)
+
+# ==========================================
+# 帳票バイト生成関数（PDF / Excel 1クリック出力用）
+# ==========================================
+def build_schedule_pdf_bytes(df_flat_target, target_mmdd_str, target_date_str):
+    buffer_sch = io.BytesIO()
+    doc_sch = SimpleDocTemplate(
+        buffer_sch,
+        pagesize=landscape(A4),
+        rightMargin=9*mm,
+        leftMargin=9*mm,
+        topMargin=14*mm,
+        bottomMargin=14*mm
+    )
+    story_sch = []
+
+    styles = getSampleStyleSheet()
+    title_style = ParagraphStyle('JpTitle', parent=styles['Heading1'], fontName=JP_FONT_BOLD, fontSize=14, leading=18, alignment=1)
+    header_cell_style = ParagraphStyle('JpHeaderBold', parent=styles['Normal'], fontName=JP_FONT_BOLD, fontSize=7.0, leading=8.5, alignment=1)
+    cell_bold_left = ParagraphStyle('JpCellBL', parent=styles['Normal'], fontName=JP_FONT_BOLD, fontSize=8.5, leading=11, alignment=0)
+    cell_bold_center = ParagraphStyle('JpCellBC', parent=styles['Normal'], fontName=JP_FONT_BOLD, fontSize=8.5, leading=11, alignment=1)
+    cell_bold_right = ParagraphStyle('JpCellBR', parent=styles['Normal'], fontName=JP_FONT_BOLD, fontSize=8.5, leading=11, alignment=2)
+    footer_left_style = ParagraphStyle('FooterLeft', parent=styles['Normal'], fontName=JP_FONT_BOLD, fontSize=8.0, leading=10.5, alignment=0)
+
+    story_sch.append(Paragraph(f"納品管理帳 【納品日: {target_mmdd_str}（{target_date_str}）】", title_style))
+    story_sch.append(Spacer(1, 4*mm))
+
+    header_labels = [
+        "納品日", "判型", "ISBN", "書名", "印回", "定価",
+        "印刷部数", "納品部数", "納品実績", "見本", "総部数",
+        "単価", "預り在庫", "売上", "納品金額", "在庫金額"
+    ]
+
+    groups = list(df_flat_target.groupby(["出版社名", "配車区分"]))
+    for idx, ((pub, vehicle), group) in enumerate(groups):
+        header_row = [Paragraph(h, header_cell_style) for h in header_labels]
+        table_data = [header_row]
+
+        sum_print_qty = 0
+        sum_delivery_qty = 0
+        sum_actual_qty = 0
+        sum_total_qty = 0
+        sum_uriage = 0
+
+        row_count = 0
+        for _, row in group.iterrows():
+            row_count += 1
+            n_qty = safe_float(row.get("納品部数", 0))
+            m_qty = safe_float(row.get("見本数", 0))
+            actual_qty = int(safe_float(row.get("納品実数", n_qty)))
+            tanka = safe_float(row.get("単価", 0))
+            total_qty = int(actual_qty + m_qty)
+            uriage = int(total_qty * tanka)
+
+            sum_print_qty += safe_float(row.get("印刷部数", 0))
+            sum_delivery_qty += n_qty
+            sum_actual_qty += actual_qty
+            sum_total_qty += total_qty
+            sum_uriage += uriage
+
+            shusu_val = str(row.get("刷数", ""))
+            shukai_val = str(row.get("刷回", ""))
+            inkai_str = f"{shusu_val}-{shukai_val}" if (shusu_val or shukai_val) else ""
+            n_date_str = format_to_mmdd(row.get("納品日", ""))
+
+            table_data.append([
+                Paragraph(n_date_str, cell_bold_center),
+                Paragraph(str(row.get('判型', '')), cell_bold_center),
+                Paragraph(str(row.get('ISBN', '')), cell_bold_center),
+                Paragraph(str(row.get('書名', '')), cell_bold_left),
+                Paragraph(inkai_str, cell_bold_center),
+                Paragraph(str(row.get('定価', '')), cell_bold_right),
+                Paragraph(str(row.get('印刷部数', '')), cell_bold_right),
+                Paragraph(str(row.get('納品部数', '')), cell_bold_right),
+                Paragraph(str(actual_qty), cell_bold_right),
+                Paragraph(str(row.get('見本数', '')), cell_bold_right),
+                Paragraph(str(total_qty), cell_bold_right),
+                Paragraph(str(row.get('単価', '')), cell_bold_right),
+                Paragraph(str(row.get('預在庫', '')), cell_bold_right),
+                Paragraph(f"{uriage:,}", cell_bold_right),
+                Paragraph(f"{uriage:,}", cell_bold_right),
+                Paragraph("0", cell_bold_right),
+            ])
+
+        while row_count < 20:
+            row_count += 1
+            table_data.append([Paragraph("", cell_bold_left) for _ in range(16)])
+
+        footer_row = [
+            Paragraph("合計", cell_bold_center),
+            Paragraph("", cell_bold_left),
+            Paragraph("", cell_bold_left),
+            Paragraph("", cell_bold_left),
+            Paragraph("", cell_bold_left),
+            Paragraph("", cell_bold_left),
+            Paragraph(f"{sum_print_qty:,.0f}", cell_bold_right),
+            Paragraph(f"{sum_delivery_qty:,.0f}", cell_bold_right),
+            Paragraph(f"{sum_actual_qty:,.0f}", cell_bold_right),
+            Paragraph("", cell_bold_left),
+            Paragraph(f"{sum_total_qty:,.0f}", cell_bold_right),
+            Paragraph("", cell_bold_left),
+            Paragraph("", cell_bold_left),
+            Paragraph(f"{sum_uriage:,.0f}", cell_bold_right),
+            Paragraph(f"{sum_uriage:,.0f}", cell_bold_right),
+            Paragraph("", cell_bold_left),
+        ]
+        table_data.append(footer_row)
+
+        col_widths = [
+            17*mm, 12*mm, 16*mm, 44*mm, 14*mm, 12*mm,
+            18*mm, 18*mm, 18*mm, 12*mm, 16*mm, 13*mm,
+            18*mm, 16*mm, 18*mm, 18*mm
+        ]
+        row_heights = [7.5*mm] + [6.5*mm] * (len(table_data) - 1)
+
+        schedule_table = Table(table_data, colWidths=col_widths, rowHeights=row_heights)
+        schedule_table.setStyle(TableStyle([
+            ('GRID', (0,0), (-1,-1), 0.5, colors.grey),
+            ('BACKGROUND', (0,0), (-1,0), colors.lightgrey),
+            ('BACKGROUND', (0,-1), (-1,-1), colors.whitesmoke),
+            ('VALIGN', (0,0), (-1,-1), 'MIDDLE'),
+            ('TOPPADDING', (0,0), (-1,-1), 0.5),
+            ('BOTTOMPADDING', (0,0), (-1,-1), 0.5),
+        ]))
+
+        story_sch.append(schedule_table)
+        story_sch.append(Spacer(1, 1.5*mm))
+        story_sch.append(Paragraph("(株)中永製本所", footer_left_style))
+        story_sch.append(Spacer(1, 3*mm))
+
+        if idx < len(groups) - 1:
+            story_sch.append(PageBreak())
+
+    doc_sch.build(story_sch)
+    return buffer_sch.getvalue()
+
+def build_schedule_xlsx_bytes(df_flat_target, target_mmdd_str, target_date_str):
+    wb = openpyxl.Workbook()
+    default_ws = wb.active
+    wb.remove(default_ws)
+
+    groups = list(df_flat_target.groupby(["出版社名", "配車区分"]))
+
+    thin_border = Border(
+        left=Side(style='thin', color='888888'),
+        right=Side(style='thin', color='888888'),
+        top=Side(style='thin', color='888888'),
+        bottom=Side(style='thin', color='888888')
+    )
+    header_fill = PatternFill(start_color="D9E1F2", end_color="D9E1F2", fill_type="solid")
+    footer_fill = PatternFill(start_color="EDEDED", end_color="EDEDED", fill_type="solid")
+
+    font_title = Font(name="Meiryo", size=14, bold=True, color="1F4E78")
+    font_sub = Font(name="Meiryo", size=9.5, bold=True, color="222222")
+    font_header = Font(name="Meiryo", size=9.0, bold=True, color="1F4E78")
+    font_cell = Font(name="Meiryo", size=9.5, bold=True)
+    font_footer = Font(name="Meiryo", size=9.5, bold=True)
+    font_corp = Font(name="Meiryo", size=8.5, bold=True, color="444444")
+
+    align_center = Alignment(horizontal="center", vertical="center", wrap_text=False)
+    align_right = Alignment(horizontal="right", vertical="center", wrap_text=False)
+    align_left = Alignment(horizontal="left", vertical="center", wrap_text=False)
+
+    for (pub, vehicle), group in groups:
+        v_label = vehicle if vehicle else "指定なし"
+        sheet_name = f"{pub}_{v_label}"
+        sheet_name = "".join(c for c in sheet_name if c not in ['\\', '/', '?', '*', '[', ':', ']'])[:31]
+        ws = wb.create_sheet(title=sheet_name)
+        ws.views.sheetView[0].showGridLines = True
+        ws.page_setup.orientation = ws.ORIENTATION_LANDSCAPE
+        ws.page_setup.paperSize = ws.PAPERSIZE_A4
+        ws.sheet_properties.pageSetUpPr.fitToPage = True
+        ws.page_setup.fitToWidth = 1
+        ws.page_setup.fitToHeight = 0
+
+        ws.cell(row=1, column=1, value=f"納品管理帳 【納品日: {target_mmdd_str}（{target_date_str}）】").font = font_title
+        ws.row_dimensions[1].height = 25
+        ws.cell(row=2, column=1, value=f"出版社: {pub}  /  配車区分: {v_label}").font = font_sub
+        ws.row_dimensions[2].height = 19
+
+        headers = [
+            "納品日", "判型", "ISBN", "書名", "印回", "定価",
+            "印刷部数", "納品部数", "納品実績", "見本", "総部数",
+            "単価", "預り在庫", "売上", "納品金額", "在庫金額"
+        ]
+        header_row_idx = 4
+        ws.row_dimensions[header_row_idx].height = 23
+        for col_idx, h_text in enumerate(headers, start=1):
+            cell = ws.cell(row=header_row_idx, column=col_idx, value=h_text)
+            cell.font = font_header
+            cell.fill = header_fill
+            cell.border = thin_border
+            cell.alignment = align_center
+
+        ws.freeze_panes = "A5"
+
+        current_row = 5
+        sum_print_qty = 0
+        sum_delivery_qty = 0
+        sum_actual_qty = 0
+        sum_total_qty = 0
+        sum_uriage = 0
+
+        row_count = 0
+        for _, row in group.iterrows():
+            row_count += 1
+            n_qty = safe_float(row.get("納品部数", 0))
+            m_qty = safe_float(row.get("見本数", 0))
+            actual_qty = int(safe_float(row.get("納品実数", n_qty)))
+            tanka = safe_float(row.get("単価", 0))
+            total_qty = int(actual_qty + m_qty)
+            uriage = int(total_qty * tanka)
+
+            sum_print_qty += safe_float(row.get("印刷部数", 0))
+            sum_delivery_qty += n_qty
+            sum_actual_qty += actual_qty
+            sum_total_qty += total_qty
+            sum_uriage += uriage
+
+            shusu_val = str(row.get("刷数", ""))
+            shukai_val = str(row.get("刷回", ""))
+            inkai_str = f"{shusu_val}-{shukai_val}" if (shusu_val or shukai_val) else ""
+            n_date_str = format_to_mmdd(row.get("納品日", ""))
+
+            row_data = [
+                n_date_str,
+                row.get("判型", ""),
+                row.get("ISBN", ""),
+                row.get("書名", ""),
+                inkai_str,
+                safe_float(row.get("定価", 0)),
+                safe_float(row.get("印刷部数", 0)),
+                n_qty,
+                actual_qty,
+                m_qty,
+                total_qty,
+                tanka,
+                safe_float(row.get("預在庫", 0)),
+                uriage,
+                uriage,
+                0
+            ]
+
+            for col_idx, val in enumerate(row_data, start=1):
+                cell = ws.cell(row=current_row, column=col_idx, value=val)
+                cell.font = font_cell
+                cell.border = thin_border
+                if col_idx in [1, 2, 3, 5]:
+                    cell.alignment = align_center
+                elif col_idx == 4:
+                    cell.alignment = align_left
+                elif col_idx in [6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]:
+                    cell.alignment = align_right
+                    cell.number_format = '#,##0'
+            ws.row_dimensions[current_row].height = 20
+            current_row += 1
+
+        while row_count < 20:
+            row_count += 1
+            for col_idx in range(1, 17):
+                cell = ws.cell(row=current_row, column=col_idx, value="")
+                cell.border = thin_border
+            ws.row_dimensions[current_row].height = 20
+            current_row += 1
+
+        footer_data = [
+            "合計", "", "", "", "", "",
+            sum_print_qty,
+            sum_delivery_qty,
+            sum_actual_qty,
+            "",
+            sum_total_qty,
+            "",
+            "",
+            sum_uriage,
+            sum_uriage,
+            ""
+        ]
+        ws.row_dimensions[current_row].height = 22
+        for col_idx, val in enumerate(footer_data, start=1):
+            cell = ws.cell(row=current_row, column=col_idx, value=val)
+            cell.font = font_footer
+            cell.fill = footer_fill
+            cell.border = thin_border
+            if col_idx == 1:
+                cell.alignment = align_center
+            elif col_idx in [7, 8, 9, 11, 14, 15]:
+                cell.alignment = align_right
+                cell.number_format = '#,##0'
+            else:
+                cell.alignment = align_center
+
+        current_row += 2
+        ws.cell(row=current_row, column=1, value="(株)中永製本所").font = font_corp
+
+        col_widths_list = [13, 10, 17, 36, 12, 11, 15, 15, 15, 11, 13, 11, 15, 15, 15, 15]
+        for i, w in enumerate(col_widths_list, start=1):
+            ws.column_dimensions[get_column_letter(i)].width = w
+
+    excel_buffer = io.BytesIO()
+    wb.save(excel_buffer)
+    return excel_buffer.getvalue()
 
 # ==========================================
 # タブ1：納品管理帳
@@ -776,8 +1092,11 @@ with tab1:
             unsafe_allow_html=True,
         )
 
+        # 画面上でも納品実数＋見本数から納品総数を即座に計算して表示
+        df_t1_display_input = sync_total_delivered(df_flat_filtered)
+
         edited_flat_df = st.data_editor(
-            df_flat_filtered,
+            df_t1_display_input,
             num_rows="fixed",
             key="grid_flat_main",
             use_container_width=False,
@@ -893,8 +1212,10 @@ with tab2:
     if not df_t2_raw.empty:
         st.success(f"✨ 納品日【 {target_mmdd_str} 】に一致する明細データが **{len(df_t2_raw)} 件** 抽出されました（納品管理帳・専用伝票の対象データ）。")
 
+        df_t2_display_input = sync_total_delivered(df_t2_raw)
+
         edited_t2_df = st.data_editor(
-            df_t2_raw,
+            df_t2_display_input,
             num_rows="fixed",
             key="grid_t2_edit",
             use_container_width=True,
@@ -964,328 +1285,35 @@ with tab2:
         df_t2_flat = sync_total_delivered(edited_t2_df)
 
         st.divider()
-        st.subheader("🖨️ 納品管理帳（PDF / きれいなExcel）＆ 専用伝票 出力")
+        st.subheader("🖨️ 納品管理帳（PDF / きれいなExcel・1クリック出力）＆ 専用伝票 出力")
         
         output_format = st.radio("納品管理帳の出力形式を選択してください", ["PDFで出力する", "Excel (.xlsx) で出力する"], horizontal=True, key="out_fmt_select")
         
         col_out1, col_out2 = st.columns(2)
         
         with col_out1:
+            cache_key = f"{target_date_str}_{len(df_t2_flat)}_{df_t2_flat.to_json(force_ascii=False)}"
+            if st.session_state.get("sch_cache_key") != cache_key:
+                st.session_state["sch_cache_key"] = cache_key
+                st.session_state["sch_pdf_bytes"] = build_schedule_pdf_bytes(df_t2_flat, target_mmdd_str, target_date_str)
+                st.session_state["sch_xlsx_bytes"] = build_schedule_xlsx_bytes(df_t2_flat, target_mmdd_str, target_date_str)
+
             if output_format == "PDFで出力する":
-                if st.button("🚀 顧客別・便別 納品管理帳PDFを生成 [A4横]", type="secondary", key="btn_generate_schedule_pdf"):
-                    buffer_sch = io.BytesIO()
-                    doc_sch = SimpleDocTemplate(
-                        buffer_sch, 
-                        pagesize=landscape(A4), 
-                        rightMargin=9*mm, 
-                        leftMargin=9*mm, 
-                        topMargin=14*mm, 
-                        bottomMargin=14*mm
-                    )
-                    story_sch = []
-                    
-                    styles = getSampleStyleSheet()
-                    title_style = ParagraphStyle('JpTitle', parent=styles['Heading1'], fontName=JP_FONT_BOLD, fontSize=14, leading=18, alignment=1)
-                    
-                    # NotoSansJP-Bold を使用したヘッダー・明細スタイル（4文字項目名も1行で収まるサイズ）
-                    header_cell_style = ParagraphStyle('JpHeaderBold', parent=styles['Normal'], fontName=JP_FONT_BOLD, fontSize=7.0, leading=8.5, alignment=1)
-                    cell_bold_left = ParagraphStyle('JpCellBL', parent=styles['Normal'], fontName=JP_FONT_BOLD, fontSize=8.5, leading=11, alignment=0)
-                    cell_bold_center = ParagraphStyle('JpCellBC', parent=styles['Normal'], fontName=JP_FONT_BOLD, fontSize=8.5, leading=11, alignment=1)
-                    cell_bold_right = ParagraphStyle('JpCellBR', parent=styles['Normal'], fontName=JP_FONT_BOLD, fontSize=8.5, leading=11, alignment=2)
-                    footer_left_style = ParagraphStyle('FooterLeft', parent=styles['Normal'], fontName=JP_FONT_BOLD, fontSize=8.0, leading=10.5, alignment=0)
-
-                    story_sch.append(Paragraph(f"納品管理帳 【納品日: {target_mmdd_str}（{target_date_str}）】", title_style))
-                    story_sch.append(Spacer(1, 4*mm))
-                    
-                    header_labels = [
-                        "納品日", "判型", "ISBN", "書名", "印回", "定価",
-                        "印刷部数", "納品部数", "納品実績", "見本", "総部数",
-                        "単価", "預り在庫", "売上", "納品金額", "在庫金額"
-                    ]
-
-                    groups = list(df_t2_flat.groupby(["出版社名", "配車区分"]))
-                    for idx, ((pub, vehicle), group) in enumerate(groups):
-                        header_row = [Paragraph(h, header_cell_style) for h in header_labels]
-                        table_data = [header_row]
-                        
-                        sum_print_qty = 0
-                        sum_delivery_qty = 0
-                        sum_actual_qty = 0
-                        sum_total_qty = 0
-                        sum_uriage = 0
-                        
-                        row_count = 0
-                        for _, row in group.iterrows():
-                            row_count += 1
-                            n_qty = safe_float(row.get("納品部数", 0))
-                            m_qty = safe_float(row.get("見本数", 0))
-                            tanka = safe_float(row.get("単価", 0))
-                            total_qty = int(safe_float(row.get("納品総数", n_qty + m_qty)))
-                            uriage = int(total_qty * tanka)
-                            
-                            sum_print_qty += safe_float(row.get("印刷部数", 0))
-                            sum_delivery_qty += n_qty
-                            sum_actual_qty += safe_float(row.get("納品実数", n_qty))
-                            sum_total_qty += total_qty
-                            sum_uriage += uriage
-
-                            shusu_val = str(row.get("刷数", ""))
-                            shukai_val = str(row.get("刷回", ""))
-                            inkai_str = f"{shusu_val}-{shukai_val}" if (shusu_val or shukai_val) else ""
-                            n_date_str = format_to_mmdd(row.get("納品日", ""))
-
-                            table_data.append([
-                                Paragraph(n_date_str, cell_bold_center),
-                                Paragraph(str(row.get('判型', '')), cell_bold_center),
-                                Paragraph(str(row.get('ISBN', '')), cell_bold_center),
-                                Paragraph(str(row.get('書名', '')), cell_bold_left),
-                                Paragraph(inkai_str, cell_bold_center),
-                                Paragraph(str(row.get('定価', '')), cell_bold_right),
-                                Paragraph(str(row.get('印刷部数', '')), cell_bold_right),
-                                Paragraph(str(row.get('納品部数', '')), cell_bold_right),
-                                Paragraph(str(row.get('納品実数', '')), cell_bold_right),
-                                Paragraph(str(row.get('見本数', '')), cell_bold_right),
-                                Paragraph(str(total_qty), cell_bold_right),
-                                Paragraph(str(row.get('単価', '')), cell_bold_right),
-                                Paragraph(str(row.get('預在庫', '')), cell_bold_right),
-                                Paragraph(f"{uriage:,}", cell_bold_right),
-                                Paragraph(f"{uriage:,}", cell_bold_right),
-                                Paragraph("0", cell_bold_right),
-                            ])
-                        
-                        while row_count < 20:
-                            row_count += 1
-                            table_data.append([Paragraph("", cell_bold_left) for _ in range(16)])
-                        
-                        footer_row = [
-                            Paragraph("合計", cell_bold_center),
-                            Paragraph("", cell_bold_left),
-                            Paragraph("", cell_bold_left),
-                            Paragraph("", cell_bold_left),
-                            Paragraph("", cell_bold_left),
-                            Paragraph("", cell_bold_left),
-                            Paragraph(f"{sum_print_qty:,.0f}", cell_bold_right),
-                            Paragraph(f"{sum_delivery_qty:,.0f}", cell_bold_right),
-                            Paragraph(f"{sum_actual_qty:,.0f}", cell_bold_right),
-                            Paragraph("", cell_bold_left),
-                            Paragraph(f"{sum_total_qty:,.0f}", cell_bold_right),
-                            Paragraph("", cell_bold_left),
-                            Paragraph("", cell_bold_left),
-                            Paragraph(f"{sum_uriage:,.0f}", cell_bold_right),
-                            Paragraph(f"{sum_uriage:,.0f}", cell_bold_right),
-                            Paragraph("", cell_bold_left),
-                        ]
-                        table_data.append(footer_row)
-                        
-                        col_widths = [
-                            17*mm, 12*mm, 16*mm, 44*mm, 14*mm, 12*mm,
-                            18*mm, 18*mm, 18*mm, 12*mm, 16*mm, 13*mm,
-                            18*mm, 16*mm, 18*mm, 18*mm
-                        ]
-                        row_heights = [7.5*mm] + [6.5*mm] * (len(table_data) - 1)
-                        
-                        schedule_table = Table(table_data, colWidths=col_widths, rowHeights=row_heights)
-                        schedule_table.setStyle(TableStyle([
-                            ('GRID', (0,0), (-1,-1), 0.5, colors.grey),
-                            ('BACKGROUND', (0,0), (-1,0), colors.lightgrey),
-                            ('BACKGROUND', (0,-1), (-1,-1), colors.whitesmoke),
-                            ('VALIGN', (0,0), (-1,-1), 'MIDDLE'),
-                            ('TOPPADDING', (0,0), (-1,-1), 0.5),
-                            ('BOTTOMPADDING', (0,0), (-1,-1), 0.5),
-                        ]))
-                        
-                        story_sch.append(schedule_table)
-                        story_sch.append(Spacer(1, 1.5*mm))
-                        story_sch.append(Paragraph("(株)中永製本所", footer_left_style))
-                        story_sch.append(Spacer(1, 3*mm))
-                        
-                        if idx < len(groups) - 1:
-                            story_sch.append(PageBreak())
-
-                    doc_sch.build(story_sch)
-                    buffer_sch.seek(0)
-                    
-                    st.download_button(
-                        label="📥 納品管理帳PDFをダウンロード [A4横]",
-                        data=buffer_sch,
-                        file_name=f"納品管理帳_{target_date_str}.pdf",
-                        mime="application/pdf",
-                        key="dl_sch_pdf"
-                    )
+                st.download_button(
+                    label="📥 納品管理帳PDFを出力 [A4横 / 1クリック]",
+                    data=st.session_state["sch_pdf_bytes"],
+                    file_name=f"納品管理帳_{target_date_str}.pdf",
+                    mime="application/pdf",
+                    key="dl_sch_pdf_1click"
+                )
             else:
-                if st.button("🚀 納品管理帳Excelを生成 [.xlsx]", type="secondary", key="btn_generate_schedule_xlsx"):
-                    wb = openpyxl.Workbook()
-                    default_ws = wb.active
-                    wb.remove(default_ws)
-                    
-                    groups = list(df_t2_flat.groupby(["出版社名", "配車区分"]))
-                    
-                    thin_border = Border(
-                        left=Side(style='thin', color='888888'),
-                        right=Side(style='thin', color='888888'),
-                        top=Side(style='thin', color='888888'),
-                        bottom=Side(style='thin', color='888888')
-                    )
-                    header_fill = PatternFill(start_color="D9E1F2", end_color="D9E1F2", fill_type="solid")
-                    footer_fill = PatternFill(start_color="EDEDED", end_color="EDEDED", fill_type="solid")
-                    
-                    font_title = Font(name="Meiryo", size=14, bold=True, color="1F4E78")
-                    font_sub = Font(name="Meiryo", size=9.5, bold=True, color="222222")
-                    font_header = Font(name="Meiryo", size=9.0, bold=True, color="1F4E78")
-                    font_cell = Font(name="Meiryo", size=9.5, bold=True)
-                    font_footer = Font(name="Meiryo", size=9.5, bold=True)
-                    font_corp = Font(name="Meiryo", size=8.5, bold=True, color="444444")
-
-                    align_center = Alignment(horizontal="center", vertical="center", wrap_text=False)
-                    align_right = Alignment(horizontal="right", vertical="center", wrap_text=False)
-                    align_left = Alignment(horizontal="left", vertical="center", wrap_text=False)
-
-                    for (pub, vehicle), group in groups:
-                        v_label = vehicle if vehicle else "指定なし"
-                        sheet_name = f"{pub}_{v_label}"
-                        sheet_name = "".join(c for c in sheet_name if c not in ['\\', '/', '?', '*', '[', ':', ']'])[:31]
-                        ws = wb.create_sheet(title=sheet_name)
-                        ws.views.sheetView[0].showGridLines = True
-                        ws.page_setup.orientation = ws.ORIENTATION_LANDSCAPE
-                        ws.page_setup.paperSize = ws.PAPERSIZE_A4
-                        ws.sheet_properties.pageSetUpPr.fitToPage = True
-                        ws.page_setup.fitToWidth = 1
-                        ws.page_setup.fitToHeight = 0
-
-                        ws.cell(row=1, column=1, value=f"納品管理帳 【納品日: {target_mmdd_str}（{target_date_str}）】").font = font_title
-                        ws.row_dimensions[1].height = 25
-                        ws.cell(row=2, column=1, value=f"出版社: {pub}  /  配車区分: {v_label}").font = font_sub
-                        ws.row_dimensions[2].height = 19
-
-                        headers = [
-                            "納品日", "判型", "ISBN", "書名", "印回", "定価", 
-                            "印刷部数", "納品部数", "納品実績", "見本", "総部数", 
-                            "単価", "預り在庫", "売上", "納品金額", "在庫金額"
-                        ]
-                        header_row_idx = 4
-                        ws.row_dimensions[header_row_idx].height = 23
-                        for col_idx, h_text in enumerate(headers, start=1):
-                            cell = ws.cell(row=header_row_idx, column=col_idx, value=h_text)
-                            cell.font = font_header
-                            cell.fill = header_fill
-                            cell.border = thin_border
-                            cell.alignment = align_center
-
-                        ws.freeze_panes = "A5"
-
-                        current_row = 5
-                        sum_print_qty = 0
-                        sum_delivery_qty = 0
-                        sum_actual_qty = 0
-                        sum_total_qty = 0
-                        sum_uriage = 0
-                        
-                        row_count = 0
-                        for _, row in group.iterrows():
-                            row_count += 1
-                            n_qty = safe_float(row.get("納品部数", 0))
-                            m_qty = safe_float(row.get("見本数", 0))
-                            tanka = safe_float(row.get("単価", 0))
-                            total_qty = int(safe_float(row.get("納品総数", n_qty + m_qty)))
-                            uriage = int(total_qty * tanka)
-                            
-                            sum_print_qty += safe_float(row.get("印刷部数", 0))
-                            sum_delivery_qty += n_qty
-                            sum_actual_qty += safe_float(row.get("納品実数", n_qty))
-                            sum_total_qty += total_qty
-                            sum_uriage += uriage
-
-                            shusu_val = str(row.get("刷数", ""))
-                            shukai_val = str(row.get("刷回", ""))
-                            inkai_str = f"{shusu_val}-{shukai_val}" if (shusu_val or shukai_val) else ""
-                            n_date_str = format_to_mmdd(row.get("納品日", ""))
-
-                            row_data = [
-                                n_date_str,
-                                row.get("判型", ""),
-                                row.get("ISBN", ""),
-                                row.get("書名", ""),
-                                inkai_str,
-                                safe_float(row.get("定価", 0)),
-                                safe_float(row.get("印刷部数", 0)),
-                                safe_float(row.get("納品部数", 0)),
-                                safe_float(row.get("納品実数", 0)),
-                                safe_float(row.get("見本数", 0)),
-                                total_qty,
-                                tanka,
-                                safe_float(row.get("預在庫", 0)),
-                                uriage,
-                                uriage,
-                                0
-                            ]
-                            
-                            for col_idx, val in enumerate(row_data, start=1):
-                                cell = ws.cell(row=current_row, column=col_idx, value=val)
-                                cell.font = font_cell
-                                cell.border = thin_border
-                                if col_idx in [1, 2, 3, 5]:
-                                    cell.alignment = align_center
-                                elif col_idx == 4:
-                                    cell.alignment = align_left
-                                elif col_idx in [6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]:
-                                    cell.alignment = align_right
-                                    cell.number_format = '#,##0'
-                            ws.row_dimensions[current_row].height = 20
-                            current_row += 1
-
-                        while row_count < 20:
-                            row_count += 1
-                            for col_idx in range(1, 17):
-                                cell = ws.cell(row=current_row, column=col_idx, value="")
-                                cell.border = thin_border
-                            ws.row_dimensions[current_row].height = 20
-                            current_row += 1
-
-                        footer_data = [
-                            "合計", "", "", "", "", "",
-                            sum_print_qty,
-                            sum_delivery_qty,
-                            sum_actual_qty,
-                            "",
-                            sum_total_qty,
-                            "",
-                            "",
-                            sum_uriage,
-                            sum_uriage,
-                            ""
-                        ]
-                        ws.row_dimensions[current_row].height = 22
-                        for col_idx, val in enumerate(footer_data, start=1):
-                            cell = ws.cell(row=current_row, column=col_idx, value=val)
-                            cell.font = font_footer
-                            cell.fill = footer_fill
-                            cell.border = thin_border
-                            if col_idx == 1:
-                                cell.alignment = align_center
-                            elif col_idx in [7, 8, 9, 11, 14, 15]:
-                                cell.alignment = align_right
-                                cell.number_format = '#,##0'
-                            else:
-                                cell.alignment = align_center
-                                
-                        current_row += 2
-                        ws.cell(row=current_row, column=1, value="(株)中永製本所").font = font_corp
-
-                        col_widths_list = [13, 10, 17, 36, 12, 11, 15, 15, 15, 11, 13, 11, 15, 15, 15, 15]
-                        for i, w in enumerate(col_widths_list, start=1):
-                            ws.column_dimensions[get_column_letter(i)].width = w
-
-                    excel_buffer = io.BytesIO()
-                    wb.save(excel_buffer)
-                    excel_buffer.seek(0)
-                    
-                    st.download_button(
-                        label="📥 納品管理帳Excelをダウンロード",
-                        data=excel_buffer,
-                        file_name=f"納品管理帳_{target_date_str}.xlsx",
-                        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                        key="dl_sch_xlsx"
-                    )
+                st.download_button(
+                    label="📥 納品管理帳Excelを出力 [.xlsx / 1クリック]",
+                    data=st.session_state["sch_xlsx_bytes"],
+                    file_name=f"納品管理帳_{target_date_str}.xlsx",
+                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    key="dl_sch_xlsx_1click"
+                )
 
         with col_out2:
             st.markdown("##### 🖨️ 専用伝票出力モード選択")
@@ -1337,7 +1365,7 @@ with tab2:
                 story_slip = []
                 
                 styles = getSampleStyleSheet()
-                slip_cell_style = ParagraphStyle('SlipCellCustom', parent=styles['Normal'], fontName=JP_FONT, fontSize=7.5, leading=9.5)
+                slip_cell_style = ParagraphStyle('SlipCellCustom', parent=styles['Normal'], fontName=JP_FONT_BOLD, fontSize=7.5, leading=9.5)
                 slip_cell_right = ParagraphStyle('SlipCellCustomR', parent=slip_cell_style, alignment=2)
                 
                 for (pub, vehicle), group in df_t2_flat.groupby(["出版社名", "配車区分"]):
