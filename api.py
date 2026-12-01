@@ -1,6 +1,7 @@
 import io
 import os
 import json
+import calendar
 import requests
 import pandas as pd
 from datetime import datetime, timedelta, date
@@ -41,10 +42,20 @@ def register_jp_font():
 JP_FONT = register_jp_font()
 
 # ==========================================
-# 1. ページ基本設定
+# 1. ページ基本設定・定数
 # ==========================================
 st.set_page_config(page_title="製本・納品管理システム", layout="wide")
-st.title("📊 製本・納品・専用伝票管理システム")
+st.title("📊 岩波書店様 納品管理帳・専用伝票印刷")
+
+FIXED_PUBLISHER = "株式会社 岩波書店"  # 全角スペース固定
+NOUKU_OPTIONS = ["すべて", "上急", "上", "中急", "中", "下急", "下"]
+
+def get_current_month_range():
+    today = date.today()
+    first_day = today.replace(day=1)
+    last_day_num = calendar.monthrange(today.year, today.month)[1]
+    last_day = today.replace(day=last_day_num)
+    return first_day, last_day
 
 # ==========================================
 # 2. Secrets設定
@@ -61,7 +72,14 @@ APP_ID = 34  # @pocket対象アプリID
 # ==========================================
 # 3. APIデータ取得関数
 # ==========================================
-def fetch_pocket_records(start_date=None, end_date=None, target_order_no=None, target_publisher=None, date_field="field-1"):
+def fetch_pocket_records(
+    start_date=None,
+    end_date=None,
+    target_order_no=None,
+    target_publisher=FIXED_PUBLISHER,
+    target_nouku=None,
+    date_field="field-52"
+):
     url = f"{POCKET_BASE_URL}/api/apps/{APP_ID}/records"
     headers = {"X-At-Pocket-API-Key": POCKET_API_KEY, "Accept": "application/json"}
     
@@ -76,7 +94,9 @@ def fetch_pocket_records(start_date=None, end_date=None, target_order_no=None, t
             end_str = end_date.strftime("%Y-%m-%d")
             query_parts.append(f'{date_field} >= "{start_str}" and {date_field} <= "{end_str}"')
         if target_publisher:
-            query_parts.append(f'field-8 like "{target_publisher}"')
+            query_parts.append(f'field-8 = "{target_publisher}"')
+        if target_nouku and target_nouku != "すべて":
+            query_parts.append(f'field-102 = "{target_nouku}"')
         if query_parts:
             params["query"] = " and ".join(query_parts)
     
@@ -99,6 +119,16 @@ def fetch_pocket_records(start_date=None, end_date=None, target_order_no=None, t
                 
                 merged_body = {**item, **rec_body}
                 merged_body["_recordId"] = str(item.get("Id", item.get("recordId", item.get("ResultId", rec_body.get("Id", "")))))
+                
+                # 出版社名（field-8）の厳密フィルタ（フォールバック取得時対策）
+                if target_publisher and str(merged_body.get("field-8", "")).strip() != target_publisher:
+                    continue
+                
+                # 納区（field-102）の厳密フィルタ
+                if target_nouku and target_nouku != "すべて":
+                    if str(merged_body.get("field-102", "")).strip() != target_nouku:
+                        continue
+                        
                 parsed_records.append(merged_body)
             
             return parsed_records
@@ -126,12 +156,17 @@ def safe_float(val):
         return 0.0
 
 # ==========================================
-# 4. 初期データロード（初期値：本日〜14日後 ＆ 岩波書店）
+# 4. 初期データロード（デフォルト：当月の納期 field-52 ＆ 株式会社 岩波書店）
 # ==========================================
 if "api_records" not in st.session_state:
-    default_start = date.today()
-    default_end = default_start + timedelta(days=14)
-    st.session_state["api_records"] = fetch_pocket_records(start_date=default_start, end_date=default_end, target_publisher="岩波書店", date_field="field-1")
+    default_start, default_end = get_current_month_range()
+    st.session_state["api_records"] = fetch_pocket_records(
+        start_date=default_start,
+        end_date=default_end,
+        target_publisher=FIXED_PUBLISHER,
+        target_nouku="すべて",
+        date_field="field-52"
+    )
 
 api_records = st.session_state.get("api_records", [])
 
@@ -139,8 +174,8 @@ api_records = st.session_state.get("api_records", [])
 # 5. タブ構成の定義
 # ==========================================
 tab1, tab2 = st.tabs([
-    "📋 タブ1: 受注一覧表 ＆ データ更新", 
-    "📦 タブ2: 納品予定表 ＆ 専用伝票発行（顧客×便別）"
+    "📋 タブ1: 納品管理帳作成", 
+    "📦 タブ2: 専用伝票発行"
 ])
 
 # ==========================================
@@ -156,6 +191,7 @@ def build_flat_data(records):
         h_ord_no = str(r.get("field-2", ""))
         h_ord_date = parse_date_safe(r.get("field-1"))
         h_due_date = parse_date_safe(r.get("field-52"))
+        h_nouku = str(r.get("field-102", ""))  # 納区 (field-102)
         h_pub = str(r.get("field-8", ""))
         h_title = str(r.get("field-13", ""))
         h_format = str(r.get("field-23", ""))
@@ -166,9 +202,11 @@ def build_flat_data(records):
         h_tanka = str(r.get("field-5", ""))
         h_price = str(r.get("field-20", ""))
         h_shusu = str(r.get("field-28", ""))    # 刷数 (field-28)
-        h_shukai = str(r.get("field-96", "")) # 刷回 (field-96) - 自動計算
+        h_shukai = str(r.get("field-96", ""))   # 刷回 (field-96) - 自動計算
         h_deposit = str(r.get("field-81", ""))
         
+        if h_nouku.lower() in ["nan", "none", ""]:
+            h_nouku = ""
         if h_tanka.lower() in ["nan", "none", ""]:
             h_tanka = "0"
         if h_shusu.lower() in ["nan", "none", ""]:
@@ -180,9 +218,12 @@ def build_flat_data(records):
         sub_88 = r.get("field-88", [])
         sub_89 = r.get("field-89", [])
         
-        max_len = max(len(sub_90) if isinstance(sub_90, list) else 0,
-                    len(sub_88) if isinstance(sub_88, list) else 0,
-                    len(sub_89) if isinstance(sub_89, list) else 0, 1)
+        max_len = max(
+            len(sub_90) if isinstance(sub_90, list) else 0,
+            len(sub_88) if isinstance(sub_88, list) else 0,
+            len(sub_89) if isinstance(sub_89, list) else 0,
+            1
+        )
         
         for i in range(max_len):
             item_90 = sub_90[i] if isinstance(sub_90, list) and len(sub_90) > i else {}
@@ -211,6 +252,7 @@ def build_flat_data(records):
                 "受注番号": h_ord_no,
                 "受注日": h_ord_date,
                 "納期": h_due_date,
+                "納区": h_nouku,
                 "出版社名": h_pub,
                 "書名": h_title,
                 "判型": h_format,
@@ -256,6 +298,7 @@ def save_group_to_pocket(group_df, original_rec, record_id):
         "field-28": str(first_row["刷数"]),
         "field-81": str(first_row["預かり在庫"]),
         "field-93": str(first_row["ISBN"]),
+        "field-102": str(first_row["納区"]) if pd.notna(first_row["納区"]) else "",
     }
     
     orig_sub_90 = original_rec.get("field-90", [])
@@ -311,41 +354,57 @@ def save_group_to_pocket(group_df, original_rec, record_id):
         return False, str(ex)
 
 # ==========================================
-# タブ1：受注一覧表 ＆ データ更新
+# タブ1：納品管理帳
 # ==========================================
 with tab1:
-    st.header("📋 受注一覧表 ＆ データ更新エディタ")
+    st.header("📋 納品管理帳")
     
     with st.expander("🔍 検索条件の変更・絞り込み", expanded=True):
-        search_date_type = st.radio("📅 期間検索の基準を選択", ["受注日（field-1）", "納期（field-52）"], horizontal=True)
-        target_date_field = "field-1" if "受注日" in search_date_type else "field-52"
+        # デフォルトを「納期（field-52）」に設定（index=0）
+        search_date_type = st.radio(
+            "📅 期間検索の基準を選択",
+            ["納期（field-52）", "受注日（field-1）"],
+            index=0,
+            horizontal=True
+        )
+        target_date_field = "field-52" if "納期" in search_date_type else "field-1"
 
-        col_s1, col_s2, col_s3, col_s4 = st.columns(4)
+        default_start_date, default_end_date = get_current_month_range()
+
+        col_s1, col_s2, col_s3, col_s4, col_s5 = st.columns([1.2, 1.2, 1.2, 1.5, 1.3])
         with col_s1:
-            default_start_date = date.today()
-            default_end_date = default_start_date + timedelta(days=14)
             t1_start = st.date_input("期間（開始）", value=default_start_date, key="t1_s")
         with col_s2:
             t1_end = st.date_input("期間（終了）", value=default_end_date, key="t1_e")
         with col_s3:
-            publisher_input = st.text_input("📖 出版社名で絞り込み", value="岩波書店", key="pub_ord")
+            selected_nouku = st.selectbox("📦 納区（field-102）", options=NOUKU_OPTIONS, index=0, key="nouku_sel")
         with col_s4:
+            st.text_input("📖 対象出版社（固定）", value=FIXED_PUBLISHER, disabled=True, key="pub_ord")
+        with col_s5:
             st.markdown("<br>", unsafe_allow_html=True)
-            only_nyuhin = st.checkbox("💡 入品日があるものだけ表示", value=False)
+            only_nyuhin = st.checkbox("💡 入品日ありのみ", value=False)
         
         if st.button("🔄 検索実行", type="primary", key="btn_s1"):
             with st.spinner("@ポケットからデータを取得中..."):
                 st.session_state["api_records"] = fetch_pocket_records(
                     start_date=t1_start, 
                     end_date=t1_end, 
-                    target_publisher=publisher_input if publisher_input else None,
+                    target_publisher=FIXED_PUBLISHER,
+                    target_nouku=selected_nouku,
                     date_field=target_date_field
                 )
             st.rerun()
 
-    df_flat_filtered = df_flat
-    if not df_flat_filtered.empty and only_nyuhin:
-        df_flat_filtered = df_flat_filtered[df_flat_filtered["入品日"].notna()].copy()
+    df_flat_filtered = df_flat.copy()
+    if not df_flat_filtered.empty:
+        # 出版社名（株式会社 岩波書店）のみ表示
+        df_flat_filtered = df_flat_filtered[df_flat_filtered["出版社名"] == FIXED_PUBLISHER]
+        # 納区フィルタ（画面側即時反映）
+        if selected_nouku != "すべて":
+            df_flat_filtered = df_flat_filtered[df_flat_filtered["納区"] == selected_nouku]
+        # 入品日フィルタ
+        if only_nyuhin:
+            df_flat_filtered = df_flat_filtered[df_flat_filtered["入品日"].notna()]
 
     if not df_flat_filtered.empty:
         edited_flat_df = st.data_editor(
@@ -360,6 +419,7 @@ with tab1:
                 "受注番号": st.column_config.TextColumn("受注番号", disabled=True),
                 "受注日": st.column_config.DateColumn("受注日", format="YYYY-MM-DD", disabled=True),
                 "納期": st.column_config.DateColumn("納期", format="YYYY-MM-DD", disabled=True),
+                "納区": st.column_config.SelectboxColumn("納区(102)", options=["", "上急", "上", "中急", "中", "下急", "下"]),
                 "出版社名": st.column_config.TextColumn("出版社名", disabled=True),
                 "書名": st.column_config.TextColumn("書名", disabled=True),
                 "判型": st.column_config.TextColumn("判型(23)"),
@@ -407,18 +467,22 @@ with tab1:
                 
                 if success_count > 0:
                     st.success(f"✅ {success_count} 件のレコードを正常に上書き保存しました！")
-                    default_start = date.today()
-                    default_end = default_start + timedelta(days=14)
-                    st.session_state["api_records"] = fetch_pocket_records(start_date=default_start, end_date=default_end, target_publisher="岩波書店")
+                    st.session_state["api_records"] = fetch_pocket_records(
+                        start_date=t1_start,
+                        end_date=t1_end,
+                        target_publisher=FIXED_PUBLISHER,
+                        target_nouku=selected_nouku,
+                        date_field=target_date_field
+                    )
                     st.rerun()
     else:
         st.info("ℹ️ 表示するデータがありません。")
 
 # ==========================================
-# タブ2：納品予定表 ＆ 専用伝票発行（顧客×便別）
+# タブ2：専用伝票発行
 # ==========================================
 with tab2:
-    st.header("📦 納品予定表 ＆ 専用伝票発行（顧客別 × 便別）")
+    st.header("📦 専用伝票発行")
     
     col_t2_1, col_t2_2 = st.columns(2)
     with col_t2_1:
@@ -429,7 +493,10 @@ with tab2:
     target_date_str = target_delivery_date.strftime("%Y-%m-%d")
     
     if not df_flat.empty:
-        df_t2_raw = df_flat[df_flat["予定日"].astype(str) == target_date_str].copy()
+        df_t2_raw = df_flat[
+            (df_flat["出版社名"] == FIXED_PUBLISHER) &
+            (df_flat["予定日"].astype(str) == target_date_str)
+        ].copy()
     else:
         df_t2_raw = pd.DataFrame()
     
@@ -453,6 +520,7 @@ with tab2:
                 "受注番号": st.column_config.TextColumn("受注番号", disabled=True),
                 "受注日": st.column_config.DateColumn("受注日", format="YYYY-MM-DD", disabled=True),
                 "納期": st.column_config.DateColumn("納期", format="YYYY-MM-DD", disabled=True),
+                "納区": st.column_config.SelectboxColumn("納区(102)", options=["", "上急", "上", "中急", "中", "下急", "下"]),
                 "出版社名": st.column_config.TextColumn("出版社名", disabled=True),
                 "書名": st.column_config.TextColumn("書名", disabled=True),
                 "判型": st.column_config.TextColumn("判型"),
@@ -499,9 +567,13 @@ with tab2:
                 
                 if success_count > 0:
                     st.success(f"✅ {success_count} 件のデータを@pocketへ正常に書き戻しました！")
-                    default_start = date.today()
-                    default_end = default_start + timedelta(days=14)
-                    st.session_state["api_records"] = fetch_pocket_records(start_date=default_start, end_date=default_end, target_publisher="岩波書店")
+                    default_start, default_end = get_current_month_range()
+                    st.session_state["api_records"] = fetch_pocket_records(
+                        start_date=default_start,
+                        end_date=default_end,
+                        target_publisher=FIXED_PUBLISHER,
+                        date_field="field-52"
+                    )
                     st.rerun()
 
         df_t2_flat = edited_t2_df
@@ -662,17 +734,15 @@ with tab2:
                     buffer_sch.seek(0)
                     
                     st.download_button(
-                        label="📥 納品管理帳(予定表)PDFをダウンロード [A4横]",
+                        label="📥 納品管理帳PDFをダウンロード [A4横]",
                         data=buffer_sch,
                         file_name=f"納品管理帳_{target_date_str}.pdf",
                         mime="application/pdf",
                         key="dl_sch_pdf"
                     )
             else:
-                if st.button("🚀 顧客別・便別 納品管理帳(予定表)Excelを生成 [.xlsx]", type="secondary", key="btn_generate_schedule_xlsx"):
+                if st.button("🚀 納品管理帳Excelを生成 [.xlsx]", type="secondary", key="btn_generate_schedule_xlsx"):
                     wb = openpyxl.Workbook()
-                    # デフォルトシートを削除してグループごとにシートを作成するか、1シートに縦に並べる形にします。
-                    # ここではPDFと同じように「出版社名 ＋ 配車便」ごとにシートを分ける構造にします。
                     default_ws = wb.active
                     wb.remove(default_ws)
                     
@@ -684,12 +754,12 @@ with tab2:
                         top=Side(style='thin', color='888888'),
                         bottom=Side(style='thin', color='888888')
                     )
-                    header_fill = PatternFill(start_color="D9D9D9", end_color="D9D9D9", fill_type="solid") # 薄いグレー
-                    footer_fill = PatternFill(start_color="F2F2F2", end_color="F2F2F2", fill_type="solid") # さらに薄いグレー
+                    header_fill = PatternFill(start_color="D9D9D9", end_color="D9D9D9", fill_type="solid")
+                    footer_fill = PatternFill(start_color="F2F2F2", end_color="F2F2F2", fill_type="solid")
                     
                     font_title = Font(name="Meiryo", size=14, bold=True)
                     font_header = Font(name="Meiryo", size=9, bold=True)
-                    font_cell = Font(name="Meiryo", size=9, bold=True) # PDF同様太字に準拠
+                    font_cell = Font(name="Meiryo", size=9, bold=True)
                     font_footer = Font(name="Meiryo", size=9, bold=True)
                     font_corp = Font(name="Meiryo", size=8)
 
@@ -699,22 +769,19 @@ with tab2:
 
                     for (pub, vehicle), group in groups:
                         sheet_name = f"{pub}_{vehicle}" if vehicle else pub
-                        # シート名の文字数制限（31文字以内）と使用不可文字の対策
                         sheet_name = "".join(c for c in sheet_name if c not in ['\\', '/', '?', '*', '[', ':', ']'])[:31]
                         ws = wb.create_sheet(title=sheet_name)
                         ws.views.sheetView[0].showGridLines = True
                         
-                        # 1. タイトル行
                         ws.cell(row=1, column=1, value=f"納品管理帳 【{target_date_str}】").font = font_title
                         ws.row_dimensions[1].height = 25
                         
-                        # 2. ヘッダー行
                         headers = [
                             "納品日", "判型", "ISBN", "書名", "印回", "定価", 
                             "印刷部数", "納品部数", "納品実績", "見本", "総部数", 
                             "単価", "預り在庫", "売上", "納品金額", "在庫金額"
                         ]
-                        ws.append([]) # 空行
+                        ws.append([])
                         ws.append(headers)
                         header_row_idx = 3
                         ws.row_dimensions[header_row_idx].height = 22
@@ -726,7 +793,6 @@ with tab2:
                             cell.border = thin_border
                             cell.alignment = align_center
 
-                        # 3. 明細データ行
                         current_row = 4
                         sum_print_qty = 0
                         sum_delivery_qty = 0
@@ -783,10 +849,9 @@ with tab2:
                                 cell.font = font_cell
                                 cell.border = thin_border
                                 
-                                # 配置と数値書式
-                                if col_idx in [1, 2, 3, 5]: # 納品日, 判型, ISBN, 印回 -> 中央
+                                if col_idx in [1, 2, 3, 5]:
                                     cell.alignment = align_center
-                                elif col_idx in [6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]: # 数値列 -> 右寄せ ＆ カンマ区切り
+                                elif col_idx in [6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]:
                                     cell.alignment = align_right
                                     cell.number_format = '#,##0'
                                 else:
@@ -794,7 +859,6 @@ with tab2:
                                     
                             current_row += 1
 
-                        # 4. 空行を埋めてPDFと同じ20行のフォーマットを維持
                         while row_count < 20:
                             row_count += 1
                             empty_row = [""] * 16
@@ -804,7 +868,6 @@ with tab2:
                                 ws.cell(row=current_row, column=col_idx).border = thin_border
                             current_row += 1
 
-                        # 5. 合計行
                         footer_data = [
                             "合計", "", "", "", "", "",
                             sum_print_qty,
@@ -835,12 +898,9 @@ with tab2:
                                 cell.alignment = align_center
                                 
                         current_row += 1
-                        
-                        # 6. 左下の社名表記
                         current_row += 1
                         ws.cell(row=current_row, column=1, value="(株)中永製本所").font = font_corp
 
-                        # 列幅の設定（PDFの比率に近い幅を自動または固定で設定）
                         col_widths_list = [14, 10, 16, 35, 12, 10, 12, 12, 12, 10, 12, 10, 12, 14, 14, 10]
                         for i, w in enumerate(col_widths_list, start=1):
                             ws.column_dimensions[get_column_letter(i)].width = w
