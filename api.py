@@ -26,6 +26,7 @@ from reportlab.pdfbase.ttfonts import TTFont
 # ==========================================
 FIXED_PUBLISHER = "株式会社 岩波書店"  # 全角スペース表記（全角・半角スペースを吸収）
 NOUKU_OPTIONS = ["すべて", "上急", "上", "中急", "中", "下急", "下"]
+INVALID_89_KEYS = {"field-89_5", "field-89_6"}  # 自動計算フィールド除外
 
 EDITABLE_COMPARE_COLS = [
     "納区", "判型", "書名", "刷数", "印刷部数", "受注数量",
@@ -96,15 +97,69 @@ else:
 APP_ID = 34  # @pocket対象アプリID
 
 # ==========================================
-# 3. ヘルパー・APIデータ取得関数
+# 3. ヘルパー・日付(MM/DD)・APIデータ取得関数
 # ==========================================
 def parse_date_safe(val):
-    if not val or str(val).lower() in ["nan", "none", ""]:
+    if not val or str(val).lower() in ["nan", "none", "nat", ""]:
         return None
+    if isinstance(val, datetime):
+        return val.date()
+    if isinstance(val, date):
+        return val
     try:
         return datetime.strptime(str(val)[:10].replace("/", "-"), "%Y-%m-%d").date()
     except ValueError:
         return None
+
+def format_to_mmdd(val):
+    """日付・YYYY-MM-DD・MM/DD などを 'MM/DD' 手入力表示用文字列へ変換する"""
+    if val is None or (isinstance(val, float) and pd.isna(val)):
+        return ""
+    if isinstance(val, (datetime, date)):
+        return val.strftime("%m/%d")
+    s = str(val).strip()
+    if not s or s.lower() in ["nan", "none", "nat"]:
+        return ""
+    d = parse_date_safe(s)
+    if d is not None:
+        return d.strftime("%m/%d")
+    m = re.match(r"^(\d{1,2})[/\-／](\d{1,2})$", s)
+    if m:
+        mm_i, dd_i = int(m.group(1)), int(m.group(2))
+        if 1 <= mm_i <= 12 and 1 <= dd_i <= 31:
+            return f"{mm_i:02d}/{dd_i:02d}"
+    return s
+
+def mmdd_to_date(val, default_year=None):
+    """'MM/DD'（または 'YYYY-MM-DD'）手入力文字列を date オブジェクトに変換する"""
+    if val is None or (isinstance(val, float) and pd.isna(val)):
+        return None
+    if isinstance(val, datetime):
+        return val.date()
+    if isinstance(val, date):
+        return val
+    s = str(val).strip().replace("／", "/").replace("-", "/")
+    if not s or s.lower() in ["nan", "none", "nat"]:
+        return None
+    if re.match(r"^\d{4}/\d{1,2}/\d{1,2}$", s):
+        try:
+            parts = [int(x) for x in s.split("/")]
+            return date(parts[0], parts[1], parts[2])
+        except ValueError:
+            return None
+    m = re.match(r"^(\d{1,2})/(\d{1,2})$", s)
+    if m:
+        yr = default_year or date.today().year
+        try:
+            return date(yr, int(m.group(1)), int(m.group(2)))
+        except ValueError:
+            return None
+    return None
+
+def mmdd_to_api_str(val, default_year=None):
+    """'MM/DD' 手入力を @pocket 保存用の 'YYYY-MM-DD' 文字列に変換する"""
+    d = mmdd_to_date(val, default_year=default_year)
+    return d.strftime("%Y-%m-%d") if d is not None else ""
 
 def safe_float(val):
     try:
@@ -149,7 +204,7 @@ def extract_sub_id(sub_item):
 def has_existing_sub_values(rec_88, rec_89):
     """サブテーブルにすでに意味のある値が入っているか判定する"""
     check_keys_88 = ["field-88_2", "field-88_4", "field-88_8", "field-88_15"]
-    check_keys_89 = ["field-89_3", "field-89_12"]
+    check_keys_89 = ["field-89_3", "field-89_4", "field-89_12"]
     if isinstance(rec_88, dict):
         for k in check_keys_88:
             v = rec_88.get(k)
@@ -162,7 +217,7 @@ def has_existing_sub_values(rec_88, rec_89):
                 return True
     return False
 
-def build_updated_sub_item(orig_sub_list, sub_i, extracted_sub_id, updated_fields):
+def build_updated_sub_item(orig_sub_list, sub_i, extracted_sub_id, updated_fields, drop_keys=None):
     """既存サブテーブルID（recordSubId / Id）を保持したまま、指定フィールドを更新した要素を返す"""
     if isinstance(orig_sub_list, list) and 0 <= sub_i < len(orig_sub_list) and isinstance(orig_sub_list[sub_i], dict):
         item = copy.deepcopy(orig_sub_list[sub_i])
@@ -172,6 +227,10 @@ def build_updated_sub_item(orig_sub_list, sub_i, extracted_sub_id, updated_field
     rec = item.get("record")
     if not isinstance(rec, dict):
         rec = {}
+
+    if drop_keys:
+        for dk in drop_keys:
+            rec.pop(dk, None)
 
     sub_id = extracted_sub_id or extract_sub_id(item)
     if sub_id:
@@ -293,8 +352,8 @@ def build_flat_data(records):
         pocket_url = f"{POCKET_BASE_URL}/apps/{APP_ID}/records/{record_id}/edit" if record_id and record_id != "None" else ""
 
         h_ord_no = str(r.get("field-2", ""))
-        h_ord_date = parse_date_safe(r.get("field-1"))
-        h_due_date = parse_date_safe(r.get("field-52"))
+        h_ord_date = format_to_mmdd(r.get("field-1"))
+        h_due_date = format_to_mmdd(r.get("field-52"))
         h_nouku = str(r.get("field-102", ""))
         h_pub = str(r.get("field-8", ""))
         h_title = str(r.get("field-13", ""))
@@ -343,7 +402,6 @@ def build_flat_data(records):
             sub_id_89 = extract_sub_id(item_89)
             rec_89 = item_89.get("record", item_89) if isinstance(item_89, dict) else {}
 
-            # 既存サブテーブルデータの有無フラグ
             existing_sub_flag = has_existing_sub_values(rec_88, rec_89)
 
             # 見本日取得優先順位: ② field-88_15 -> ① field-54
@@ -402,10 +460,10 @@ def build_flat_data(records):
                 "見本数": str(m_raw if m_raw is not None else ""),
                 "納品実数": jitsusu_int,
                 "納品総数": total_delivered,
-                "予定日": parse_date_safe(rec_90.get("field-90_8") if isinstance(rec_90, dict) else None),
-                "入品日": parse_date_safe(rec_90.get("field-90_10") if isinstance(rec_90, dict) else None),
-                "納品日": parse_date_safe(rec_88.get("field-88_2") if isinstance(rec_88, dict) else None),
-                "見本日": parse_date_safe(mihon_date_raw),
+                "予定日": format_to_mmdd(rec_90.get("field-90_8") if isinstance(rec_90, dict) else None),
+                "入品日": format_to_mmdd(rec_90.get("field-90_10") if isinstance(rec_90, dict) else None),
+                "納品日": format_to_mmdd(rec_88.get("field-88_2") if isinstance(rec_88, dict) else None),
+                "見本日": format_to_mmdd(mihon_date_raw),
                 "単価": h_tanka,
                 "預在庫": h_deposit,
                 "在庫納品": bool(rec_88.get("field-88_6", False) if isinstance(rec_88, dict) else False),
@@ -505,21 +563,22 @@ def save_group_to_pocket(group_df, original_rec, record_id):
     first_row = calc_df.iloc[0]
 
     # 見本日（① field-54 にも書き込み）
-    mihon_date_str = str(first_row["見本日"]) if pd.notna(first_row.get("見本日")) else ""
+    mihon_date_str = mmdd_to_api_str(first_row.get("見本日", ""))
+    tanka_str = str(first_row.get("単価", "")).strip()
 
     record_payload = {
-        "field-1": str(first_row["受注日"]) if pd.notna(first_row["受注日"]) else "",
-        "field-2": str(first_row["受番号"]),
-        "field-3": str(first_row["印刷部数"]),
-        "field-4": str(first_row["受注数量"]),
-        "field-5": str(first_row["単価"]),
-        "field-20": str(first_row["定価"]),
-        "field-23": str(first_row["判型"]),
-        "field-28": str(first_row["刷数"]),
+        "field-1": mmdd_to_api_str(first_row.get("受注日", "")),
+        "field-2": str(first_row.get("受番号", "")),
+        "field-3": str(first_row.get("印刷部数", "")),
+        "field-4": str(first_row.get("受注数量", "")),
+        "field-5": tanka_str,  # ①親データ 単価
+        "field-20": str(first_row.get("定価", "")),
+        "field-23": str(first_row.get("判型", "")),
+        "field-28": str(first_row.get("刷数", "")),
         "field-54": mihon_date_str,  # ①親データ 見本日
-        "field-81": str(first_row["預在庫"]),
-        "field-93": str(first_row["ISBN"]),
-        "field-102": str(first_row["納区"]) if pd.notna(first_row["納区"]) else "",
+        "field-81": str(first_row.get("預在庫", "")),
+        "field-93": str(first_row.get("ISBN", "")),
+        "field-102": str(first_row.get("納区", "") or ""),
     }
 
     # サブテーブル field-90（既存サブテーブルIDを保持して更新）
@@ -534,8 +593,8 @@ def save_group_to_pocket(group_df, original_rec, record_id):
                 sub_i,
                 sub_id_90,
                 {
-                    "field-90_8": str(row["予定日"]) if pd.notna(row.get("予定日")) else "",
-                    "field-90_10": str(row["入品日"]) if pd.notna(row.get("入品日")) else "",
+                    "field-90_8": mmdd_to_api_str(row.get("予定日", "")),
+                    "field-90_10": mmdd_to_api_str(row.get("入品日", "")),
                 }
             )
         )
@@ -549,7 +608,7 @@ def save_group_to_pocket(group_df, original_rec, record_id):
         sub_id_88 = str(row.get("_id_88", "") or "")
         h_val = row.get("配車区分", "")
         haisha_clean = "" if (pd.isna(h_val) or str(h_val).lower() in ["nan", "none", ""]) else str(h_val)
-        m_date_row_str = str(row["見本日"]) if pd.notna(row.get("見本日")) else ""
+        m_date_row_str = mmdd_to_api_str(row.get("見本日", ""))
 
         sub88_list.append(
             build_updated_sub_item(
@@ -557,7 +616,7 @@ def save_group_to_pocket(group_df, original_rec, record_id):
                 sub_i,
                 sub_id_88,
                 {
-                    "field-88_2": str(row["納品日"]) if pd.notna(row.get("納品日")) else "",
+                    "field-88_2": mmdd_to_api_str(row.get("納品日", "")),
                     "field-88_4": str(row.get("納品部数", "")),
                     "field-88_5": str(row.get("摘要", "")),
                     "field-88_6": bool(row.get("在庫納品", False)),
@@ -571,13 +630,14 @@ def save_group_to_pocket(group_df, original_rec, record_id):
         )
     record_payload["field-88"] = sub88_list
 
-    # サブテーブル field-89（③請求書データ：既存サブテーブルIDを保持して更新）
+    # サブテーブル field-89（③請求書データ：既存サブテーブルIDを保持し、自動計算フィールドを除外して更新）
     orig_sub_89 = original_rec.get("field-89", [])
     sub89_list = []
     for _, row in calc_df.iterrows():
         sub_i = int(row["_sub_idx"])
         sub_id_89 = str(row.get("_id_89", "") or "")
         total_val = int(row.get("納品総数", 0))
+        row_tanka = str(row.get("単価", tanka_str)).strip()
 
         sub89_list.append(
             build_updated_sub_item(
@@ -586,8 +646,10 @@ def save_group_to_pocket(group_df, original_rec, record_id):
                 sub_id_89,
                 {
                     "field-89_3": str(total_val),               # ③納品総数（納品実数+見本数）
+                    "field-89_4": row_tanka,                    # ③単価（field-5 と同時書き戻し）
                     "field-89_12": str(row.get("見本数", "")), # ③見本数量
-                }
+                },
+                drop_keys=INVALID_89_KEYS,
             )
         )
     record_payload["field-89"] = sub89_list
@@ -624,9 +686,9 @@ with tab1:
 
         col_s1, col_s2, col_s3, col_s4, col_s5 = st.columns([1.2, 1.2, 1.2, 1.5, 1.3])
         with col_s1:
-            t1_start = st.date_input("期間（開始）", value=default_start_date, key="t1_s")
+            t1_s_str = st.text_input("期間（開始）月/日", value=format_to_mmdd(default_start_date), placeholder="12/01", key="t1_s")
         with col_s2:
-            t1_end = st.date_input("期間（終了）", value=default_end_date, key="t1_e")
+            t1_e_str = st.text_input("期間（終了）月/日", value=format_to_mmdd(default_end_date), placeholder="12/31", key="t1_e")
         with col_s3:
             selected_nouku = st.selectbox("📦 納区（field-102）", options=NOUKU_OPTIONS, index=0, key="nouku_sel")
         with col_s4:
@@ -634,6 +696,9 @@ with tab1:
         with col_s5:
             st.markdown("<br>", unsafe_allow_html=True)
             only_nyuhin = st.checkbox("💡 入品日ありのみ", value=False)
+
+        t1_start = mmdd_to_date(t1_s_str) or default_start_date
+        t1_end = mmdd_to_date(t1_e_str) or default_end_date
         
         if st.button("🔄 検索実行", type="primary", key="btn_s1"):
             with st.spinner("@ポケットからデータを取得中..."):
@@ -654,7 +719,7 @@ with tab1:
         if selected_nouku != "すべて":
             df_flat_filtered = df_flat_filtered[df_flat_filtered["納区"] == selected_nouku]
         if only_nyuhin:
-            df_flat_filtered = df_flat_filtered[df_flat_filtered["入品日"].notna()]
+            df_flat_filtered = df_flat_filtered[df_flat_filtered["入品日"].astype(str).str.strip() != ""]
 
     if not df_flat_filtered.empty:
         existing_sub_count = int(df_flat_filtered["_has_existing_sub"].sum()) if "_has_existing_sub" in df_flat_filtered.columns else 0
@@ -684,7 +749,7 @@ with tab1:
                 "_record_idx": None, "_sub_idx": None, "_id_90": None, "_id_88": None, "_id_89": None,
                 "_has_existing_sub": None,
                 "受注日": None, "予定日": None, "入品日": None, "配車区分": None, "出版社名": None,
-                "納期": st.column_config.DateColumn("納期", format="MM/DD", disabled=True, width="small"),
+                "納期": st.column_config.TextColumn("納期", disabled=True, width="small"),
                 "納区": st.column_config.SelectboxColumn("納区", options=["", "上急", "上", "中急", "中", "下急", "下"], width="small"),
                 "受番号": st.column_config.TextColumn("受番号", disabled=True, width="small"),
                 "ISBN": st.column_config.TextColumn("ISBN", disabled=True, width="small"),
@@ -699,8 +764,8 @@ with tab1:
                 "見本数": st.column_config.TextColumn("見本数", width="small"),
                 "納品実数": st.column_config.NumberColumn("納品実数", format="%d", width="small"),
                 "納品総数": st.column_config.NumberColumn("納品総数", format="%d", disabled=True, width="small"),
-                "納品日": st.column_config.DateColumn("納品日", format="MM/DD", width="small"),
-                "見本日": st.column_config.DateColumn("見本日", format="MM/DD", width="small"),
+                "納品日": st.column_config.TextColumn("納品日", width="small"),
+                "見本日": st.column_config.TextColumn("見本日", width="small"),
                 "単価": st.column_config.TextColumn("単価", width="small"),
                 "預在庫": st.column_config.TextColumn("預在庫", width="small"),
                 "在庫納品": st.column_config.CheckboxColumn("在庫納品", disabled=True, width="small"),
@@ -754,16 +819,23 @@ with tab2:
     
     col_t2_1, col_t2_2 = st.columns(2)
     with col_t2_1:
-        target_delivery_date = st.date_input("対象予定日を指定 (field-90_8)", value=date.today(), key="target_deliv_date")
+        t2_date_input_str = st.text_input(
+            "対象予定日を指定 月/日 (field-90_8)",
+            value=format_to_mmdd(date.today()),
+            placeholder="12/02",
+            key="target_deliv_date"
+        )
     with col_t2_2:
         auto_copy_delivery = st.checkbox("💡 予定日を確定納品日(88_2)へ自動転記する", value=False)
     
+    target_delivery_date = mmdd_to_date(t2_date_input_str) or date.today()
+    target_mmdd_str = format_to_mmdd(target_delivery_date)
     target_date_str = target_delivery_date.strftime("%Y-%m-%d")
     
     if not df_flat.empty:
         df_t2_raw = df_flat[
             df_flat["出版社名"].apply(lambda v: is_same_publisher(v, FIXED_PUBLISHER)) &
-            (df_flat["予定日"].astype(str) == target_date_str)
+            (df_flat["予定日"].astype(str).apply(format_to_mmdd) == target_mmdd_str)
         ].copy()
     else:
         df_t2_raw = pd.DataFrame()
@@ -771,10 +843,10 @@ with tab2:
     if not df_t2_raw.empty:
         if auto_copy_delivery:
             for idx, row in df_t2_raw.iterrows():
-                if pd.isna(row["納品日"]) or str(row["納品日"]) in ["NaT", "", "None"]:
-                    df_t2_raw.at[idx, "納品日"] = target_delivery_date
+                if str(row["納品日"]).strip() in ["", "None", "nan", "NaT"]:
+                    df_t2_raw.at[idx, "納品日"] = target_mmdd_str
                     
-        st.success(f"✨ 予定日【 {target_date_str} 】の明細データが **{len(df_t2_raw)} 件** ヒットしました！下の表で直接入力・編集できます。")
+        st.success(f"✨ 予定日【 {target_mmdd_str} 】の明細データが **{len(df_t2_raw)} 件** ヒットしました！下の表で直接入力・編集できます。")
         
         edited_t2_df = st.data_editor(
             df_t2_raw,
@@ -786,8 +858,8 @@ with tab2:
                 "_record_idx": None, "_sub_idx": None, "_id_90": None, "_id_88": None, "_id_89": None,
                 "_has_existing_sub": None,
                 "受番号": st.column_config.TextColumn("受番号", disabled=True),
-                "受注日": st.column_config.DateColumn("受注日", format="YYYY-MM-DD", disabled=True),
-                "納期": st.column_config.DateColumn("納期", format="YYYY-MM-DD", disabled=True),
+                "受注日": st.column_config.TextColumn("受注日", disabled=True),
+                "納期": st.column_config.TextColumn("納期", disabled=True),
                 "納区": st.column_config.SelectboxColumn("納区", options=["", "上急", "上", "中急", "中", "下急", "下"]),
                 "出版社名": st.column_config.TextColumn("出版社名", disabled=True),
                 "書名": st.column_config.TextColumn("書名", disabled=True),
@@ -796,10 +868,10 @@ with tab2:
                 "印刷部数": st.column_config.TextColumn("印刷部数"),
                 "受注数量": st.column_config.TextColumn("受注数量"),
                 "定価": st.column_config.TextColumn("定価", disabled=True),
-                "予定日": st.column_config.DateColumn("予定日", format="YYYY-MM-DD"),
-                "入品日": st.column_config.DateColumn("入品日", format="YYYY-MM-DD"),
-                "納品日": st.column_config.DateColumn("納品日", format="YYYY-MM-DD"),
-                "見本日": st.column_config.DateColumn("見本日", format="YYYY-MM-DD"),
+                "予定日": st.column_config.TextColumn("予定日"),
+                "入品日": st.column_config.TextColumn("入品日"),
+                "納品日": st.column_config.TextColumn("納品日"),
+                "見本日": st.column_config.TextColumn("見本日"),
                 "刷数": st.column_config.TextColumn("刷数"),
                 "刷回": st.column_config.TextColumn("刷回", disabled=True),
                 "預在庫": st.column_config.TextColumn("預在庫"),
@@ -927,8 +999,7 @@ with tab2:
                             shukai_val = str(row.get("刷回", ""))
                             inkai_str = f"{shusu_val}-{shukai_val}" if (shusu_val or shukai_val) else ""
 
-                            n_date_val = row.get("納品日", "")
-                            n_date_str = str(n_date_val)[:10] if pd.notna(n_date_val) else ""
+                            n_date_str = format_to_mmdd(row.get("納品日", ""))
 
                             table_data.append([
                                 Paragraph(f"<b>{n_date_str}</b>", cell_75_center),
@@ -1087,8 +1158,7 @@ with tab2:
                             shukai_val = str(row.get("刷回", ""))
                             inkai_str = f"{shusu_val}-{shukai_val}" if (shusu_val or shukai_val) else ""
 
-                            n_date_val = row.get("納品日", "")
-                            n_date_str = str(n_date_val)[:10] if pd.notna(n_date_val) else ""
+                            n_date_str = format_to_mmdd(row.get("納品日", ""))
 
                             row_data = [
                                 n_date_str,
@@ -1301,4 +1371,4 @@ with tab2:
                     key="dl_slip_pdf"
                 )
     else:
-        st.info(f"ℹ️ 指定された予定日【 {target_date_str} 】に該当するデータはありません。")
+        st.info(f"ℹ️ 指定された予定日【 {target_mmdd_str} 】に該当するデータはありません。")
