@@ -726,7 +726,6 @@ with tab1:
         if existing_sub_count > 0:
             st.warning(f"⚠️ サブテーブル（field-88 / field-89）に既存データが入っている行が **{existing_sub_count} 行** あります。保存時はサブテーブルID（recordSubId / Id）を保持して更新します。")
 
-        # 明細グリッド上部へ保存ボタンを配置
         save_clicked_t1 = st.button("💾 変更があった行だけを@pocketへ自動上書き保存する", type="primary", key="btn_save_changed_t1")
 
         st.markdown(
@@ -783,6 +782,9 @@ with tab1:
             }
         )
 
+        # タブ2（納品日一致抽出・帳票・伝票）へ渡す最新のタブ1明細を保持
+        st.session_state["latest_t1_df"] = sync_total_delivered(edited_flat_df)
+
         if save_clicked_t1:
             recalc_df = sync_total_delivered(edited_flat_df)
             changed_rows = get_changed_rows_df(recalc_df, st.session_state.get("base_flat_df"))
@@ -816,45 +818,50 @@ with tab1:
                     )
                     st.rerun()
     else:
+        st.session_state["latest_t1_df"] = pd.DataFrame()
         st.info("ℹ️ 表示するデータがありません。")
 
 # ==========================================
-# タブ2：専用伝票発行
+# タブ2：納品日一致抽出 → 納品管理帳（PDF/Excel）＆ 専用伝票
 # ==========================================
 with tab2:
-    st.header("📦 専用伝票発行")
-    
+    st.header("📦 納品管理帳・専用伝票出力（タブ1 納品日一致抽出）")
+
+    source_t1_df = st.session_state.get("latest_t1_df", df_flat)
+
     col_t2_1, col_t2_2 = st.columns(2)
     with col_t2_1:
         t2_date_input_str = st.text_input(
-            "対象予定日を指定 月/日 (field-90_8)",
+            "対象納品日を指定 月/日（タブ1の納品日と一致）",
             value=format_to_mmdd(date.today()),
             placeholder="12/02",
-            key="target_deliv_date"
+            key="target_nouhin_date_mmdd"
         )
     with col_t2_2:
-        auto_copy_delivery = st.checkbox("💡 予定日を確定納品日(88_2)へ自動転記する", value=False)
-    
-    target_delivery_date = mmdd_to_date(t2_date_input_str) or date.today()
-    target_mmdd_str = format_to_mmdd(target_delivery_date)
-    target_date_str = target_delivery_date.strftime("%Y-%m-%d")
-    
-    if not df_flat.empty:
-        df_t2_raw = df_flat[
-            df_flat["出版社名"].apply(lambda v: is_same_publisher(v, FIXED_PUBLISHER)) &
-            (df_flat["予定日"].astype(str).apply(format_to_mmdd) == target_mmdd_str)
+        auto_copy_delivery = st.checkbox("💡 納品日が空の行へ指定の納品日を自動セットする", value=False)
+
+    target_nouhin_date = mmdd_to_date(t2_date_input_str) or date.today()
+    target_mmdd_str = format_to_mmdd(target_nouhin_date)
+    target_date_str = target_nouhin_date.strftime("%Y-%m-%d")
+
+    if source_t1_df is not None and not source_t1_df.empty:
+        df_t2_base = source_t1_df[
+            source_t1_df["出版社名"].apply(lambda v: is_same_publisher(v, FIXED_PUBLISHER))
+        ].copy()
+        if auto_copy_delivery:
+            for idx, row in df_t2_base.iterrows():
+                if format_to_mmdd(row.get("納品日", "")) == "":
+                    df_t2_base.at[idx, "納品日"] = target_mmdd_str
+
+        df_t2_raw = df_t2_base[
+            df_t2_base["納品日"].apply(lambda v: format_to_mmdd(v) == target_mmdd_str)
         ].copy()
     else:
         df_t2_raw = pd.DataFrame()
-    
+
     if not df_t2_raw.empty:
-        if auto_copy_delivery:
-            for idx, row in df_t2_raw.iterrows():
-                if str(row["納品日"]).strip() in ["", "None", "nan", "NaT"]:
-                    df_t2_raw.at[idx, "納品日"] = target_mmdd_str
-                    
-        st.success(f"✨ 予定日【 {target_mmdd_str} 】の明細データが **{len(df_t2_raw)} 件** ヒットしました！下の表で直接入力・編集できます。")
-        
+        st.success(f"✨ 納品日【 {target_mmdd_str} 】に一致する明細データが **{len(df_t2_raw)} 件** 抽出されました（納品管理帳・専用伝票の対象データ）。")
+
         edited_t2_df = st.data_editor(
             df_t2_raw,
             num_rows="fixed",
@@ -894,7 +901,7 @@ with tab2:
                 "伝票番号": st.column_config.TextColumn("伝票番号"),
             }
         )
-        
+
         if st.button("💾 変更があった行だけを@pocketへ自動上書き保存する", type="primary", key="btn_save_changed_t2"):
             recalc_t2 = sync_total_delivered(edited_t2_df)
             changed_t2 = get_changed_rows_df(recalc_t2, st.session_state.get("base_flat_df"))
@@ -923,18 +930,19 @@ with tab2:
                     reload_initial_data()
                     st.rerun()
 
+        # 納品管理帳（PDF/Excel）および専用伝票の共通対象データ
         df_t2_flat = sync_total_delivered(edited_t2_df)
 
         st.divider()
-        st.subheader("🖨️ 各種出力形式の選択（PDF ＆ Excel）")
+        st.subheader("🖨️ 納品管理帳（PDF / きれいなExcel）＆ 専用伝票 出力")
         
-        output_format = st.radio("出力形式を選択してください", ["PDFで出力する", "Excel (.xlsx) で出力する"], horizontal=True, key="out_fmt_select")
+        output_format = st.radio("納品管理帳の出力形式を選択してください", ["PDFで出力する", "Excel (.xlsx) で出力する"], horizontal=True, key="out_fmt_select")
         
         col_out1, col_out2 = st.columns(2)
         
         with col_out1:
             if output_format == "PDFで出力する":
-                if st.button("🚀 顧客別・便別 納品管理帳(予定表)PDFを生成 [A4横]", type="secondary", key="btn_generate_schedule_pdf"):
+                if st.button("🚀 顧客別・便別 納品管理帳PDFを生成 [A4横]", type="secondary", key="btn_generate_schedule_pdf"):
                     buffer_sch = io.BytesIO()
                     doc_sch = SimpleDocTemplate(
                         buffer_sch, 
@@ -955,12 +963,11 @@ with tab2:
                     cell_center = ParagraphStyle('JpCellC', parent=styles['Normal'], fontName=JP_FONT, fontSize=8.5, leading=11, alignment=1)
                     footer_left_style = ParagraphStyle('FooterLeft', parent=styles['Normal'], fontName=JP_FONT, fontSize=7.5, leading=10, alignment=0)
 
-                    story_sch.append(Paragraph(f"<b>納品管理帳 【{target_date_str}】</b>", title_style))
+                    story_sch.append(Paragraph(f"<b>納品管理帳 【納品日: {target_mmdd_str}（{target_date_str}）】</b>", title_style))
                     story_sch.append(Spacer(1, 4*mm))
                     
                     groups = list(df_t2_flat.groupby(["出版社名", "配車区分"]))
                     for idx, ((pub, vehicle), group) in enumerate(groups):
-                        
                         header_row = [
                             Paragraph("<b>納品日</b>", cell_75_center),
                             Paragraph("<b>判型</b>", cell_75_center),
@@ -1005,7 +1012,6 @@ with tab2:
                             shusu_val = str(row.get("刷数", ""))
                             shukai_val = str(row.get("刷回", ""))
                             inkai_str = f"{shusu_val}-{shukai_val}" if (shusu_val or shukai_val) else ""
-
                             n_date_str = format_to_mmdd(row.get("納品日", ""))
 
                             table_data.append([
@@ -1095,51 +1101,59 @@ with tab2:
                     groups = list(df_t2_flat.groupby(["出版社名", "配車区分"]))
                     
                     thin_border = Border(
-                        left=Side(style='thin', color='888888'),
-                        right=Side(style='thin', color='888888'),
-                        top=Side(style='thin', color='888888'),
-                        bottom=Side(style='thin', color='888888')
+                        left=Side(style='thin', color='999999'),
+                        right=Side(style='thin', color='999999'),
+                        top=Side(style='thin', color='999999'),
+                        bottom=Side(style='thin', color='999999')
                     )
-                    header_fill = PatternFill(start_color="D9D9D9", end_color="D9D9D9", fill_type="solid")
-                    footer_fill = PatternFill(start_color="F2F2F2", end_color="F2F2F2", fill_type="solid")
+                    header_fill = PatternFill(start_color="D9E1F2", end_color="D9E1F2", fill_type="solid")
+                    footer_fill = PatternFill(start_color="EDEDED", end_color="EDEDED", fill_type="solid")
                     
-                    font_title = Font(name="Meiryo", size=14, bold=True)
-                    font_header = Font(name="Meiryo", size=9, bold=True)
-                    font_cell = Font(name="Meiryo", size=9, bold=True)
+                    font_title = Font(name="Meiryo", size=13, bold=True, color="1F4E78")
+                    font_sub = Font(name="Meiryo", size=9, bold=True, color="333333")
+                    font_header = Font(name="Meiryo", size=9, bold=True, color="1F4E78")
+                    font_cell = Font(name="Meiryo", size=9, bold=False)
                     font_footer = Font(name="Meiryo", size=9, bold=True)
-                    font_corp = Font(name="Meiryo", size=8)
+                    font_corp = Font(name="Meiryo", size=8.5, color="555555")
 
                     align_center = Alignment(horizontal="center", vertical="center")
                     align_right = Alignment(horizontal="right", vertical="center")
                     align_left = Alignment(horizontal="left", vertical="center")
 
                     for (pub, vehicle), group in groups:
-                        sheet_name = f"{pub}_{vehicle}" if vehicle else pub
+                        v_label = vehicle if vehicle else "指定なし"
+                        sheet_name = f"{pub}_{v_label}"
                         sheet_name = "".join(c for c in sheet_name if c not in ['\\', '/', '?', '*', '[', ':', ']'])[:31]
                         ws = wb.create_sheet(title=sheet_name)
                         ws.views.sheetView[0].showGridLines = True
-                        
-                        ws.cell(row=1, column=1, value=f"納品管理帳 【{target_date_str}】").font = font_title
-                        ws.row_dimensions[1].height = 25
-                        
+                        ws.page_setup.orientation = ws.ORIENTATION_LANDSCAPE
+                        ws.page_setup.paperSize = ws.PAPERSIZE_A4
+                        ws.sheet_properties.pageSetUpPr.fitToPage = True
+                        ws.page_setup.fitToWidth = 1
+                        ws.page_setup.fitToHeight = 0
+
+                        ws.cell(row=1, column=1, value=f"納品管理帳 【納品日: {target_mmdd_str}（{target_date_str}）】").font = font_title
+                        ws.row_dimensions[1].height = 24
+                        ws.cell(row=2, column=1, value=f"出版社: {pub}  /  配車区分: {v_label}").font = font_sub
+                        ws.row_dimensions[2].height = 18
+
                         headers = [
                             "納品日", "判型", "ISBN", "書名", "印回", "定価", 
                             "印刷部数", "納品部数", "納品実績", "見本", "総部数", 
                             "単価", "預り在庫", "売上", "納品金額", "在庫金額"
                         ]
-                        ws.append([])
-                        ws.append(headers)
-                        header_row_idx = 3
+                        header_row_idx = 4
                         ws.row_dimensions[header_row_idx].height = 22
-                        
-                        for col_idx in range(1, len(headers) + 1):
-                            cell = ws.cell(row=header_row_idx, column=col_idx)
+                        for col_idx, h_text in enumerate(headers, start=1):
+                            cell = ws.cell(row=header_row_idx, column=col_idx, value=h_text)
                             cell.font = font_header
                             cell.fill = header_fill
                             cell.border = thin_border
                             cell.alignment = align_center
 
-                        current_row = 4
+                        ws.freeze_panes = "A5"
+
+                        current_row = 5
                         sum_print_qty = 0
                         sum_delivery_qty = 0
                         sum_actual_qty = 0
@@ -1164,7 +1178,6 @@ with tab2:
                             shusu_val = str(row.get("刷数", ""))
                             shukai_val = str(row.get("刷回", ""))
                             inkai_str = f"{shusu_val}-{shukai_val}" if (shusu_val or shukai_val) else ""
-
                             n_date_str = format_to_mmdd(row.get("納品日", ""))
 
                             row_data = [
@@ -1186,31 +1199,26 @@ with tab2:
                                 0
                             ]
                             
-                            ws.append(row_data)
-                            ws.row_dimensions[current_row].height = 20
-                            
-                            for col_idx in range(1, len(row_data) + 1):
-                                cell = ws.cell(row=current_row, column=col_idx)
+                            for col_idx, val in enumerate(row_data, start=1):
+                                cell = ws.cell(row=current_row, column=col_idx, value=val)
                                 cell.font = font_cell
                                 cell.border = thin_border
-                                
                                 if col_idx in [1, 2, 3, 5]:
                                     cell.alignment = align_center
+                                elif col_idx == 4:
+                                    cell.alignment = align_left
                                 elif col_idx in [6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]:
                                     cell.alignment = align_right
                                     cell.number_format = '#,##0'
-                                else:
-                                    cell.alignment = align_left
-                                    
+                            ws.row_dimensions[current_row].height = 20
                             current_row += 1
 
                         while row_count < 20:
                             row_count += 1
-                            empty_row = [""] * 16
-                            ws.append(empty_row)
-                            ws.row_dimensions[current_row].height = 20
                             for col_idx in range(1, 17):
-                                ws.cell(row=current_row, column=col_idx).border = thin_border
+                                cell = ws.cell(row=current_row, column=col_idx, value="")
+                                cell.border = thin_border
+                            ws.row_dimensions[current_row].height = 20
                             current_row += 1
 
                         footer_data = [
@@ -1226,11 +1234,9 @@ with tab2:
                             sum_uriage,
                             ""
                         ]
-                        ws.append(footer_data)
-                        ws.row_dimensions[current_row].height = 20
-                        
-                        for col_idx in range(1, 17):
-                            cell = ws.cell(row=current_row, column=col_idx)
+                        ws.row_dimensions[current_row].height = 22
+                        for col_idx, val in enumerate(footer_data, start=1):
+                            cell = ws.cell(row=current_row, column=col_idx, value=val)
                             cell.font = font_footer
                             cell.fill = footer_fill
                             cell.border = thin_border
@@ -1242,11 +1248,10 @@ with tab2:
                             else:
                                 cell.alignment = align_center
                                 
-                        current_row += 1
-                        current_row += 1
+                        current_row += 2
                         ws.cell(row=current_row, column=1, value="(株)中永製本所").font = font_corp
 
-                        col_widths_list = [14, 10, 16, 35, 12, 10, 12, 12, 12, 10, 12, 10, 12, 14, 14, 10]
+                        col_widths_list = [12, 10, 16, 36, 12, 10, 12, 12, 12, 10, 12, 10, 12, 14, 14, 10]
                         for i, w in enumerate(col_widths_list, start=1):
                             ws.column_dimensions[get_column_letter(i)].width = w
 
@@ -1255,7 +1260,7 @@ with tab2:
                     excel_buffer.seek(0)
                     
                     st.download_button(
-                        label="📥 納品管理帳(予定表)Excelをダウンロード",
+                        label="📥 納品管理帳Excelをダウンロード",
                         data=excel_buffer,
                         file_name=f"納品管理帳_{target_date_str}.xlsx",
                         mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
@@ -1274,7 +1279,6 @@ with tab2:
             if st.button("🚀 【専用伝票】PDFを生成する", type="primary", key="btn_generate_slips"):
                 grouped = df_t2_flat.groupby(["出版社名", "配車区分"])
                 
-                updated_count = 0
                 for (pub, vehicle), group in grouped:
                     max_slip_no = 0
                     for r in df_flat.to_dict(orient="records"):
@@ -1288,7 +1292,6 @@ with tab2:
                     for idx, row in group.iterrows():
                         if not str(row["伝票番号"]).isdigit():
                             df_t2_flat.at[idx, "伝票番号"] = str(current_no)
-                            updated_count += 1
                 
                 for r_idx, group_df in df_t2_flat.groupby("_record_idx"):
                     r_idx = int(r_idx)
@@ -1378,4 +1381,4 @@ with tab2:
                     key="dl_slip_pdf"
                 )
     else:
-        st.info(f"ℹ️ 指定された予定日【 {target_mmdd_str} 】に該当するデータはありません。")
+        st.info(f"ℹ️ タブ1の明細に、納品日【 {target_mmdd_str} 】と一致するデータはありません。")
