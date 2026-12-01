@@ -1,5 +1,6 @@
 import io
 import os
+import re
 import json
 import calendar
 import requests
@@ -23,8 +24,19 @@ from reportlab.pdfbase.ttfonts import TTFont
 # ==========================================
 # 0. 定数・日本語フォント（NotoSansJP）の登録関数
 # ==========================================
-FIXED_PUBLISHER = "株式会社 岩波書店"  # 全角スペース固定
+FIXED_PUBLISHER = "株式会社 岩波書店"  # 全角スペース表記（全角・半角スペースを吸収）
 NOUKU_OPTIONS = ["すべて", "上急", "上", "中急", "中", "下急", "下"]
+
+def normalize_space(text):
+    """全角・半角スペースの揺れを吸収して正規化する"""
+    if text is None:
+        return ""
+    s = str(text).replace("\u3000", " ")
+    s = re.sub(r"\s+", " ", s).strip()
+    return s
+
+def is_same_publisher(val, target=FIXED_PUBLISHER):
+    return normalize_space(val) == normalize_space(target)
 
 def get_current_month_range():
     today = date.today()
@@ -109,7 +121,9 @@ def fetch_pocket_records(
             end_str = end_date.strftime("%Y-%m-%d")
             query_parts.append(f'{date_field} >= "{start_str}" and {date_field} <= "{end_str}"')
         if target_publisher:
-            query_parts.append(f'field-8 = "{target_publisher}"')
+            norm_pub = normalize_space(target_publisher)
+            search_word = norm_pub.split(" ")[-1] if " " in norm_pub else norm_pub
+            query_parts.append(f'field-8 like "{search_word}"')
         if target_nouku and target_nouku != "すべて":
             query_parts.append(f'field-102 = "{target_nouku}"')
 
@@ -128,7 +142,6 @@ def fetch_pocket_records(
 
             response = requests.get(url, headers=headers, params=params, timeout=20)
 
-            # query付きでエラーが出た場合は原因を表示して停止（無条件全件取得への誤フォールバック防止）
             if response.status_code != 200:
                 st.error(f"❌ APIエラー (ステータスコード {response.status_code}): query={query_str} / {response.text}")
                 break
@@ -158,11 +171,11 @@ def fetch_pocket_records(
                     if d_val is None or not (start_date <= d_val <= end_date):
                         continue
 
-                # 出版社名フィルタ（株式会社 岩波書店 のみ）
-                if target_publisher and str(merged_body.get("field-8", "")).strip() != target_publisher:
+                # 出版社名フィルタ（全角・半角スペースを吸収して照合）
+                if target_publisher and not is_same_publisher(merged_body.get("field-8", ""), target_publisher):
                     continue
 
-                # 納区フィルタ（field-102）
+                # 納区フィルタ（field-102 ドロップダウン単一選択）
                 if target_nouku and target_nouku != "すべて":
                     if str(merged_body.get("field-102", "")).strip() != target_nouku:
                         continue
@@ -431,7 +444,7 @@ with tab1:
 
     df_flat_filtered = df_flat.copy()
     if not df_flat_filtered.empty:
-        df_flat_filtered = df_flat_filtered[df_flat_filtered["出版社名"] == FIXED_PUBLISHER]
+        df_flat_filtered = df_flat_filtered[df_flat_filtered["出版社名"].apply(lambda v: is_same_publisher(v, FIXED_PUBLISHER))]
         if selected_nouku != "すべて":
             df_flat_filtered = df_flat_filtered[df_flat_filtered["納区"] == selected_nouku]
         if only_nyuhin:
@@ -526,7 +539,7 @@ with tab2:
     
     if not df_flat.empty:
         df_t2_raw = df_flat[
-            (df_flat["出版社名"] == FIXED_PUBLISHER) &
+            df_flat["出版社名"].apply(lambda v: is_same_publisher(v, FIXED_PUBLISHER)) &
             (df_flat["予定日"].astype(str) == target_date_str)
         ].copy()
     else:
@@ -966,7 +979,7 @@ with tab2:
                 for (pub, vehicle), group in grouped:
                     max_slip_no = 0
                     for r in df_flat.to_dict(orient="records"):
-                        if r["出版社名"] == pub and r["配車区分"] == vehicle:
+                        if is_same_publisher(r["出版社名"], pub) and r["配車区分"] == vehicle:
                             s_no = str(r["専用伝票番号"])
                             if s_no.isdigit():
                                 max_slip_no = max(max_slip_no, int(s_no))
@@ -986,7 +999,7 @@ with tab2:
                         continue
                     save_group_to_pocket(group_df, original_rec, record_id)
 
-                st.success(f"🔒 番号死守ガード適用 ＆ @pocket自動保存完了")
+                st.success("🔒 番号死守ガード適用 ＆ @pocket自動保存完了")
                 
                 is_test_mode = "テスト用" in print_mode
                 slip_page_size = A4 if is_test_mode else (170 * mm, 120 * mm)
