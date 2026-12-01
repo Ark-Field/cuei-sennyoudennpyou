@@ -28,9 +28,17 @@ FIXED_PUBLISHER = "株式会社 岩波書店"  # 全角スペース表記（全�
 NOUKU_OPTIONS = ["すべて", "上急", "上", "中急", "中", "下急", "下"]
 
 EDITABLE_COMPARE_COLS = [
-    "納区", "判型", "印刷部数", "受注数量", "予定日", "入品日",
-    "納品日", "刷数", "預かり在庫", "納品部数", "見本",
-    "PL数", "単価", "摘要", "専用伝票番号", "配車区分"
+    "納区", "判型", "書名", "刷数", "印刷部数", "受注数量",
+    "納品部数", "見本数", "納品実数", "納品総数", "納品日", "見本日",
+    "単価", "預在庫", "在庫納品", "摘要", "PL数", "伝票番号"
+]
+
+DISPLAY_COLUMN_ORDER = [
+    "詳細", "納期", "納区", "受番号", "ISBN", "判型", "書名",
+    "刷数", "刷回", "定価", "印刷部数", "受注数量",
+    "納品部数", "見本数", "納品実数", "納品総数",
+    "納品日", "見本日", "単価", "預在庫", "在庫納品",
+    "摘要", "PL数", "伝票番号"
 ]
 
 def normalize_space(text):
@@ -113,6 +121,72 @@ def _norm_cell(val):
     if s.lower() in ["nan", "none", "nat"]:
         return ""
     return s
+
+def pick_by_priority(sources, priority_keys):
+    """priority_keys の順に空でない最初の値を返す"""
+    for key in priority_keys:
+        val = sources.get(key)
+        if val is not None and str(val).strip() != "" and str(val).lower() not in ["nan", "none", "nat"]:
+            return val
+    return ""
+
+def extract_sub_id(sub_item):
+    """サブテーブル要素から既存ID（recordSubId / Id）を取得する"""
+    if not isinstance(sub_item, dict):
+        return ""
+    for key in ["recordSubId", "Id", "id", "subRecordId"]:
+        val = sub_item.get(key)
+        if val is not None and str(val).strip() != "" and str(val).lower() != "none":
+            return str(val).strip()
+    rec = sub_item.get("record")
+    if isinstance(rec, dict):
+        for key in ["recordSubId", "Id", "id"]:
+            val = rec.get(key)
+            if val is not None and str(val).strip() != "" and str(val).lower() != "none":
+                return str(val).strip()
+    return ""
+
+def has_existing_sub_values(rec_88, rec_89):
+    """サブテーブルにすでに意味のある値が入っているか判定する"""
+    check_keys_88 = ["field-88_2", "field-88_4", "field-88_8", "field-88_15"]
+    check_keys_89 = ["field-89_3", "field-89_12"]
+    if isinstance(rec_88, dict):
+        for k in check_keys_88:
+            v = rec_88.get(k)
+            if v is not None and str(v).strip() not in ["", "None", "nan", "0", "0.0"]:
+                return True
+    if isinstance(rec_89, dict):
+        for k in check_keys_89:
+            v = rec_89.get(k)
+            if v is not None and str(v).strip() not in ["", "None", "nan", "0", "0.0"]:
+                return True
+    return False
+
+def build_updated_sub_item(orig_sub_list, sub_i, extracted_sub_id, updated_fields):
+    """既存サブテーブルID（recordSubId / Id）を保持したまま、指定フィールドを更新した要素を返す"""
+    if isinstance(orig_sub_list, list) and 0 <= sub_i < len(orig_sub_list) and isinstance(orig_sub_list[sub_i], dict):
+        item = copy.deepcopy(orig_sub_list[sub_i])
+    else:
+        item = {}
+
+    rec = item.get("record")
+    if not isinstance(rec, dict):
+        rec = {}
+
+    sub_id = extracted_sub_id or extract_sub_id(item)
+    if sub_id:
+        if "recordSubId" in item:
+            item["recordSubId"] = sub_id
+        elif "Id" in item:
+            item["Id"] = sub_id
+        else:
+            item["recordSubId"] = sub_id
+
+    for k, v in updated_fields.items():
+        rec[k] = v
+
+    item["record"] = rec
+    return item
 
 def fetch_pocket_records(
     start_date=None,
@@ -217,7 +291,7 @@ def build_flat_data(records):
     for record_idx, r in enumerate(records):
         record_id = str(r.get("_recordId", ""))
         pocket_url = f"{POCKET_BASE_URL}/apps/{APP_ID}/records/{record_id}/edit" if record_id and record_id != "None" else ""
-        
+
         h_ord_no = str(r.get("field-2", ""))
         h_ord_date = parse_date_safe(r.get("field-1"))
         h_due_date = parse_date_safe(r.get("field-52"))
@@ -226,7 +300,7 @@ def build_flat_data(records):
         h_title = str(r.get("field-13", ""))
         h_format = str(r.get("field-23", ""))
         h_isbn = str(r.get("field-93", ""))
-        
+
         h_print_qty = str(r.get("field-3", ""))
         h_qty = str(r.get("field-4", ""))
         h_tanka = str(r.get("field-5", ""))
@@ -234,7 +308,8 @@ def build_flat_data(records):
         h_shusu = str(r.get("field-28", ""))
         h_shukai = str(r.get("field-96", ""))
         h_deposit = str(r.get("field-81", ""))
-        
+        h_mihon_date_parent = r.get("field-54", "")  # ①親データ 見本日
+
         if h_nouku.lower() in ["nan", "none", ""]:
             h_nouku = ""
         if h_tanka.lower() in ["nan", "none", ""]:
@@ -247,65 +322,112 @@ def build_flat_data(records):
         sub_90 = r.get("field-90", [])
         sub_88 = r.get("field-88", [])
         sub_89 = r.get("field-89", [])
-        
+
         max_len = max(
             len(sub_90) if isinstance(sub_90, list) else 0,
             len(sub_88) if isinstance(sub_88, list) else 0,
             len(sub_89) if isinstance(sub_89, list) else 0,
             1
         )
-        
+
         for i in range(max_len):
             item_90 = sub_90[i] if isinstance(sub_90, list) and len(sub_90) > i else {}
-            sub_id_90 = item_90.get("recordSubId", item_90.get("Id", ""))
+            sub_id_90 = extract_sub_id(item_90)
             rec_90 = item_90.get("record", item_90) if isinstance(item_90, dict) else {}
-            
+
             item_88 = sub_88[i] if isinstance(sub_88, list) and len(sub_88) > i else {}
-            sub_id_88 = item_88.get("recordSubId", item_88.get("Id", ""))
+            sub_id_88 = extract_sub_id(item_88)
             rec_88 = item_88.get("record", item_88) if isinstance(item_88, dict) else {}
-            
-            haisha_val = str(rec_88.get("field-88_10", ""))
+
+            item_89 = sub_89[i] if isinstance(sub_89, list) and len(sub_89) > i else {}
+            sub_id_89 = extract_sub_id(item_89)
+            rec_89 = item_89.get("record", item_89) if isinstance(item_89, dict) else {}
+
+            # 既存サブテーブルデータの有無フラグ
+            existing_sub_flag = has_existing_sub_values(rec_88, rec_89)
+
+            # 見本日取得優先順位: ② field-88_15 -> ① field-54
+            mihon_date_raw = pick_by_priority(
+                {
+                    "field-88_15": rec_88.get("field-88_15") if isinstance(rec_88, dict) else "",
+                    "field-54": h_mihon_date_parent,
+                },
+                ["field-88_15", "field-54"]
+            )
+
+            # 見本数取得優先順位: ② field-88_8 -> ③ field-89_12
+            m_raw = pick_by_priority(
+                {
+                    "field-88_8": rec_88.get("field-88_8") if isinstance(rec_88, dict) else "",
+                    "field-89_12": rec_89.get("field-89_12") if isinstance(rec_89, dict) else "",
+                },
+                ["field-88_8", "field-89_12"]
+            )
+
+            # 納品部数（② field-88_4 納品予定値）
+            nouhin_busu_str = str(rec_88.get("field-88_4", "") if isinstance(rec_88, dict) else "")
+            if nouhin_busu_str.lower() in ["nan", "none"]:
+                nouhin_busu_str = ""
+
+            # 納品実数（手入力・確定値）と納品総数（納品実数 + 見本数 -> ③ field-89_3）
+            jitsusu_int = 0
+            m_qty_val = safe_float(m_raw)
+            total_delivered = int(jitsusu_int + m_qty_val)
+
+            haisha_val = str(rec_88.get("field-88_10", "") if isinstance(rec_88, dict) else "")
             if not haisha_val or haisha_val.lower() in ["nan", "none", ""]:
                 haisha_val = ""
 
-            n_qty_val = safe_float(rec_88.get("field-88_4", ""))
-            m_qty_val = safe_float(rec_88.get("field-88_8", ""))
-            total_delivered = int(n_qty_val + m_qty_val)
-
             flat.append({
-                "@pocket詳細": pocket_url,
+                "詳細": pocket_url,
                 "_record_idx": record_idx,
                 "_sub_idx": i,
                 "_id_90": sub_id_90,
                 "_id_88": sub_id_88,
-                "受注番号": h_ord_no,
+                "_id_89": sub_id_89,
+                "_has_existing_sub": existing_sub_flag,
                 "受注日": h_ord_date,
                 "納期": h_due_date,
                 "納区": h_nouku,
-                "出版社名": h_pub,
-                "書名": h_title,
-                "判型": h_format,
+                "受番号": h_ord_no,
                 "ISBN": h_isbn,
-                "印刷部数": h_print_qty,
-                "受注数量": h_qty,
-                "定価": h_price,
-                "予定日": parse_date_safe(rec_90.get("field-90_8")),
-                "入品日": parse_date_safe(rec_90.get("field-90_10")),
-                "納品日": parse_date_safe(rec_88.get("field-88_2")),
+                "判型": h_format,
+                "書名": h_title,
                 "刷数": h_shusu,
                 "刷回": h_shukai,
-                "預かり在庫": h_deposit,
-                "納品部数": str(rec_88.get("field-88_4", "")),
-                "見本": str(rec_88.get("field-88_8", "")),
+                "定価": h_price,
+                "印刷部数": h_print_qty,
+                "受注数量": h_qty,
+                "納品部数": nouhin_busu_str,
+                "見本数": str(m_raw if m_raw is not None else ""),
+                "納品実数": jitsusu_int,
                 "納品総数": total_delivered,
-                "在庫納品": bool(rec_88.get("field-88_6", False)),
-                "PL数": str(rec_88.get("field-88_7", "")),
+                "予定日": parse_date_safe(rec_90.get("field-90_8") if isinstance(rec_90, dict) else None),
+                "入品日": parse_date_safe(rec_90.get("field-90_10") if isinstance(rec_90, dict) else None),
+                "納品日": parse_date_safe(rec_88.get("field-88_2") if isinstance(rec_88, dict) else None),
+                "見本日": parse_date_safe(mihon_date_raw),
                 "単価": h_tanka,
-                "摘要": str(rec_88.get("field-88_5", "")),
-                "専用伝票番号": str(rec_88.get("field-88_9", "")),
+                "預在庫": h_deposit,
+                "在庫納品": bool(rec_88.get("field-88_6", False) if isinstance(rec_88, dict) else False),
+                "摘要": str(rec_88.get("field-88_5", "") if isinstance(rec_88, dict) else ""),
+                "PL数": str(rec_88.get("field-88_7", "") if isinstance(rec_88, dict) else ""),
+                "伝票番号": str(rec_88.get("field-88_9", "") if isinstance(rec_88, dict) else ""),
                 "配車区分": haisha_val,
+                "出版社名": h_pub,
             })
     return flat
+
+def sync_total_delivered(df):
+    """画面上の 納品実数 + 見本数 から 納品総数 を自動算出して反映する"""
+    if df is None or df.empty:
+        return df
+    out = df.copy()
+    for idx, row in out.iterrows():
+        jitsusu_val = int(safe_float(row.get("納品実数", 0)))
+        mihon_val = int(safe_float(row.get("見本数", 0)))
+        out.at[idx, "納品実数"] = jitsusu_val
+        out.at[idx, "納品総数"] = jitsusu_val + mihon_val
+    return out
 
 def get_changed_rows_df(edited_df, base_df):
     """初期基準データ(base_df)と比較し、変更があった行だけを含むDataFrameを返す"""
@@ -375,72 +497,108 @@ tab1, tab2 = st.tabs([
 ])
 
 # ==========================================
-# 共通の保存処理ヘルパー関数
+# 共通の保存処理ヘルパー関数（①親・②納品・③請求へ同時書き戻し）
 # ==========================================
 def save_group_to_pocket(group_df, original_rec, record_id):
     update_url = f"{POCKET_BASE_URL}/api/apps/{APP_ID}/records/{record_id}"
-    first_row = group_df.iloc[0]
-    
+    calc_df = sync_total_delivered(group_df)
+    first_row = calc_df.iloc[0]
+
+    # 見本日（① field-54 にも書き込み）
+    mihon_date_str = str(first_row["見本日"]) if pd.notna(first_row.get("見本日")) else ""
+
     record_payload = {
         "field-1": str(first_row["受注日"]) if pd.notna(first_row["受注日"]) else "",
-        "field-2": str(first_row["受注番号"]),
+        "field-2": str(first_row["受番号"]),
         "field-3": str(first_row["印刷部数"]),
         "field-4": str(first_row["受注数量"]),
         "field-5": str(first_row["単価"]),
         "field-20": str(first_row["定価"]),
         "field-23": str(first_row["判型"]),
         "field-28": str(first_row["刷数"]),
-        "field-81": str(first_row["預かり在庫"]),
+        "field-54": mihon_date_str,  # ①親データ 見本日
+        "field-81": str(first_row["預在庫"]),
         "field-93": str(first_row["ISBN"]),
         "field-102": str(first_row["納区"]) if pd.notna(first_row["納区"]) else "",
     }
-    
+
+    # サブテーブル field-90（既存サブテーブルIDを保持して更新）
     orig_sub_90 = original_rec.get("field-90", [])
     sub90_list = []
-    for _, row in group_df.iterrows():
+    for _, row in calc_df.iterrows():
         sub_i = int(row["_sub_idx"])
-        item_90 = copy.deepcopy(orig_sub_90[sub_i]) if (isinstance(orig_sub_90, list) and len(orig_sub_90) > sub_i) else {}
-        rec_90_dict = item_90.get("record", {}) if isinstance(item_90, dict) else {}
-        
-        rec_90_dict["field-90_8"] = str(row["予定日"]) if pd.notna(row["予定日"]) else ""
-        rec_90_dict["field-90_10"] = str(row["入品日"]) if pd.notna(row["入品日"]) else ""
-        item_90["record"] = rec_90_dict
-        sub90_list.append(item_90)
+        sub_id_90 = str(row.get("_id_90", "") or "")
+        sub90_list.append(
+            build_updated_sub_item(
+                orig_sub_90,
+                sub_i,
+                sub_id_90,
+                {
+                    "field-90_8": str(row["予定日"]) if pd.notna(row.get("予定日")) else "",
+                    "field-90_10": str(row["入品日"]) if pd.notna(row.get("入品日")) else "",
+                }
+            )
+        )
     record_payload["field-90"] = sub90_list
 
+    # サブテーブル field-88（②納品書データ：既存サブテーブルIDを保持して更新）
     orig_sub_88 = original_rec.get("field-88", [])
     sub88_list = []
-    for _, row in group_df.iterrows():
+    for _, row in calc_df.iterrows():
         sub_i = int(row["_sub_idx"])
-        item_88 = copy.deepcopy(orig_sub_88[sub_i]) if (isinstance(orig_sub_88, list) and len(orig_sub_88) > sub_i) else {}
-        rec_dict = item_88.get("record", {}) if isinstance(item_88, dict) else {}
-        
-        rec_dict["field-88_2"] = str(row["納品日"]) if pd.notna(row["納品日"]) else ""
-        rec_dict["field-88_4"] = str(row["納品部数"])
-        rec_dict["field-88_5"] = str(row["摘要"])
-        rec_dict["field-88_6"] = bool(row["在庫納品"])
-        rec_dict["field-88_7"] = str(row["PL数"])
-        rec_dict["field-88_8"] = str(row["見本"])
-        rec_dict["field-88_9"] = str(row["専用伝票番号"])
-        
-        h_val = row["配車区分"]
-        if pd.isna(h_val) or str(h_val).lower() in ["nan", "none", ""]:
-            rec_dict["field-88_10"] = ""
-        else:
-            rec_dict["field-88_10"] = str(h_val)
-        
-        item_88["record"] = rec_dict
-        sub88_list.append(item_88)
-    
+        sub_id_88 = str(row.get("_id_88", "") or "")
+        h_val = row.get("配車区分", "")
+        haisha_clean = "" if (pd.isna(h_val) or str(h_val).lower() in ["nan", "none", ""]) else str(h_val)
+        m_date_row_str = str(row["見本日"]) if pd.notna(row.get("見本日")) else ""
+
+        sub88_list.append(
+            build_updated_sub_item(
+                orig_sub_88,
+                sub_i,
+                sub_id_88,
+                {
+                    "field-88_2": str(row["納品日"]) if pd.notna(row.get("納品日")) else "",
+                    "field-88_4": str(row.get("納品部数", "")),
+                    "field-88_5": str(row.get("摘要", "")),
+                    "field-88_6": bool(row.get("在庫納品", False)),
+                    "field-88_7": str(row.get("PL数", "")),
+                    "field-88_8": str(row.get("見本数", "")),      # ②見本数量
+                    "field-88_9": str(row.get("伝票番号", "")),
+                    "field-88_10": haisha_clean,
+                    "field-88_15": m_date_row_str,               # ②見本日
+                }
+            )
+        )
     record_payload["field-88"] = sub88_list
+
+    # サブテーブル field-89（③請求書データ：既存サブテーブルIDを保持して更新）
+    orig_sub_89 = original_rec.get("field-89", [])
+    sub89_list = []
+    for _, row in calc_df.iterrows():
+        sub_i = int(row["_sub_idx"])
+        sub_id_89 = str(row.get("_id_89", "") or "")
+        total_val = int(row.get("納品総数", 0))
+
+        sub89_list.append(
+            build_updated_sub_item(
+                orig_sub_89,
+                sub_i,
+                sub_id_89,
+                {
+                    "field-89_3": str(total_val),               # ③納品総数（納品実数+見本数）
+                    "field-89_12": str(row.get("見本数", "")), # ③見本数量
+                }
+            )
+        )
+    record_payload["field-89"] = sub89_list
+
     payload = {"apiVersion": 1.1, "record": record_payload}
-    
     headers = {
-        "X-At-Pocket-API-Key": POCKET_API_KEY, 
-        "Accept": "application/json", 
+        "X-At-Pocket-API-Key": POCKET_API_KEY,
+        "Accept": "application/json",
         "Content-Type": "application/json"
     }
-    
+
     try:
         res = requests.put(update_url, headers=headers, json=payload, timeout=15)
         return res.status_code in [200, 204], res.text
@@ -499,52 +657,68 @@ with tab1:
             df_flat_filtered = df_flat_filtered[df_flat_filtered["入品日"].notna()]
 
     if not df_flat_filtered.empty:
+        existing_sub_count = int(df_flat_filtered["_has_existing_sub"].sum()) if "_has_existing_sub" in df_flat_filtered.columns else 0
+        if existing_sub_count > 0:
+            st.warning(f"⚠️ サブテーブル（field-88 / field-89）に既存データが入っている行が **{existing_sub_count} 行** あります。保存時はサブテーブルID（recordSubId / Id）を保持して更新します。")
+
+        st.markdown(
+            """
+            <style>
+            [data-testid="stDataFrame"] {
+                font-size: 12px;
+            }
+            </style>
+            """,
+            unsafe_allow_html=True,
+        )
+
         edited_flat_df = st.data_editor(
             df_flat_filtered,
             num_rows="fixed",
             key="grid_flat_main",
             use_container_width=True,
+            height=1200,
+            column_order=DISPLAY_COLUMN_ORDER,
             column_config={
-                "@pocket詳細": st.column_config.LinkColumn("🔗 @pocket編集", display_text="📝 編集画面を開く"),
-                "_record_idx": None, "_sub_idx": None, "_id_90": None, "_id_88": None,
-                "受注番号": st.column_config.TextColumn("受注番号", disabled=True),
-                "受注日": st.column_config.DateColumn("受注日", format="YYYY-MM-DD", disabled=True),
-                "納期": st.column_config.DateColumn("納期", format="YYYY-MM-DD", disabled=True),
-                "納区": st.column_config.SelectboxColumn("納区(102)", options=["", "上急", "上", "中急", "中", "下急", "下"]),
-                "出版社名": st.column_config.TextColumn("出版社名", disabled=True),
-                "書名": st.column_config.TextColumn("書名", disabled=True),
-                "判型": st.column_config.TextColumn("判型(23)"),
-                "ISBN": st.column_config.TextColumn("ISBN", disabled=True),
-                "印刷部数": st.column_config.TextColumn("印刷部数(3)"),
-                "受注数量": st.column_config.TextColumn("受注数量(4)"),
-                "定価": st.column_config.TextColumn("定価", disabled=True),
-                "予定日": st.column_config.DateColumn("予定日(90_8)", format="YYYY-MM-DD"),
-                "入品日": st.column_config.DateColumn("入品日(90_10)", format="YYYY-MM-DD"),
-                "納品日": st.column_config.DateColumn("納品日", format="YYYY-MM-DD"),
-                "刷数": st.column_config.TextColumn("刷数(28)"),
-                "刷回": st.column_config.TextColumn("刷回(96)", disabled=True),
-                "預かり在庫": st.column_config.TextColumn("預かり在庫(81)"),
-                "納品部数": st.column_config.TextColumn("納品部数"),
-                "見本": st.column_config.TextColumn("見本"),
-                "納品総数": st.column_config.NumberColumn("納品総数", disabled=True, format="%d"),
-                "在庫納品": st.column_config.CheckboxColumn("在庫納品", disabled=True),
-                "PL数": st.column_config.TextColumn("PL数"),
-                "単価": st.column_config.TextColumn("単価(5)"),
-                "摘要": st.column_config.TextColumn("摘要"),
-                "専用伝票番号": st.column_config.TextColumn("伝票番号(88_9)"),
-                "配車区分": st.column_config.SelectboxColumn("配車区分", options=["", "A便", "B便", "C便", "自社便", "宅配便"]),
+                "詳細": st.column_config.LinkColumn("詳細", display_text="開く", width="small"),
+                "_record_idx": None, "_sub_idx": None, "_id_90": None, "_id_88": None, "_id_89": None,
+                "_has_existing_sub": None,
+                "受注日": None, "予定日": None, "入品日": None, "配車区分": None, "出版社名": None,
+                "納期": st.column_config.DateColumn("納期", format="MM/DD", disabled=True, width="small"),
+                "納区": st.column_config.SelectboxColumn("納区", options=["", "上急", "上", "中急", "中", "下急", "下"], width="small"),
+                "受番号": st.column_config.TextColumn("受番号", disabled=True, width="small"),
+                "ISBN": st.column_config.TextColumn("ISBN", disabled=True, width="small"),
+                "判型": st.column_config.TextColumn("判型", width="small"),
+                "書名": st.column_config.TextColumn("書名", disabled=True, width="large"),
+                "刷数": st.column_config.TextColumn("刷数", width="small"),
+                "刷回": st.column_config.TextColumn("刷回", disabled=True, width="small"),
+                "定価": st.column_config.TextColumn("定価", disabled=True, width="small"),
+                "印刷部数": st.column_config.TextColumn("印刷部数", width="small"),
+                "受注数量": st.column_config.TextColumn("受注数量", width="small"),
+                "納品部数": st.column_config.TextColumn("納品部数", width="small"),
+                "見本数": st.column_config.TextColumn("見本数", width="small"),
+                "納品実数": st.column_config.NumberColumn("納品実数", format="%d", width="small"),
+                "納品総数": st.column_config.NumberColumn("納品総数", format="%d", disabled=True, width="small"),
+                "納品日": st.column_config.DateColumn("納品日", format="MM/DD", width="small"),
+                "見本日": st.column_config.DateColumn("見本日", format="MM/DD", width="small"),
+                "単価": st.column_config.TextColumn("単価", width="small"),
+                "預在庫": st.column_config.TextColumn("預在庫", width="small"),
+                "在庫納品": st.column_config.CheckboxColumn("在庫納品", disabled=True, width="small"),
+                "摘要": st.column_config.TextColumn("摘要", width="small"),
+                "PL数": st.column_config.TextColumn("PL数", width="small"),
+                "伝票番号": st.column_config.TextColumn("伝票番号", width="small"),
             }
         )
         
         st.divider()
         if st.button("💾 変更があった行だけを@pocketへ自動上書き保存する", type="primary", key="btn_save_changed_t1"):
-            changed_rows = get_changed_rows_df(edited_flat_df, st.session_state.get("base_flat_df"))
+            recalc_df = sync_total_delivered(edited_flat_df)
+            changed_rows = get_changed_rows_df(recalc_df, st.session_state.get("base_flat_df"))
             if changed_rows.empty:
                 st.info("ℹ️ 変更が検知された行はありません。")
             else:
                 changed_rec_indices = sorted(changed_rows["_record_idx"].astype(int).unique())
-                # 変更があったレコードに属する全明細行を対象にする
-                target_save_df = edited_flat_df[edited_flat_df["_record_idx"].astype(int).isin(changed_rec_indices)]
+                target_save_df = recalc_df[recalc_df["_record_idx"].astype(int).isin(changed_rec_indices)]
                 
                 success_count = 0
                 for r_idx, group_df in target_save_df.groupby("_record_idx"):
@@ -608,12 +782,13 @@ with tab2:
             key="grid_t2_edit",
             use_container_width=True,
             column_config={
-                "@pocket詳細": st.column_config.LinkColumn("🔗 @pocket編集", display_text="📝 編集画面を開く"),
-                "_record_idx": None, "_sub_idx": None, "_id_90": None, "_id_88": None,
-                "受注番号": st.column_config.TextColumn("受注番号", disabled=True),
+                "詳細": st.column_config.LinkColumn("詳細", display_text="開く"),
+                "_record_idx": None, "_sub_idx": None, "_id_90": None, "_id_88": None, "_id_89": None,
+                "_has_existing_sub": None,
+                "受番号": st.column_config.TextColumn("受番号", disabled=True),
                 "受注日": st.column_config.DateColumn("受注日", format="YYYY-MM-DD", disabled=True),
                 "納期": st.column_config.DateColumn("納期", format="YYYY-MM-DD", disabled=True),
-                "納区": st.column_config.SelectboxColumn("納区(102)", options=["", "上急", "上", "中急", "中", "下急", "下"]),
+                "納区": st.column_config.SelectboxColumn("納区", options=["", "上急", "上", "中急", "中", "下急", "下"]),
                 "出版社名": st.column_config.TextColumn("出版社名", disabled=True),
                 "書名": st.column_config.TextColumn("書名", disabled=True),
                 "判型": st.column_config.TextColumn("判型"),
@@ -624,28 +799,31 @@ with tab2:
                 "予定日": st.column_config.DateColumn("予定日", format="YYYY-MM-DD"),
                 "入品日": st.column_config.DateColumn("入品日", format="YYYY-MM-DD"),
                 "納品日": st.column_config.DateColumn("納品日", format="YYYY-MM-DD"),
-                "刷数": st.column_config.TextColumn("刷数(28)"),
-                "刷回": st.column_config.TextColumn("刷回(96)", disabled=True),
-                "預かり在庫": st.column_config.TextColumn("預かり在庫"),
+                "見本日": st.column_config.DateColumn("見本日", format="YYYY-MM-DD"),
+                "刷数": st.column_config.TextColumn("刷数"),
+                "刷回": st.column_config.TextColumn("刷回", disabled=True),
+                "預在庫": st.column_config.TextColumn("預在庫"),
                 "納品部数": st.column_config.TextColumn("納品部数"),
-                "見本": st.column_config.TextColumn("見本"),
+                "見本数": st.column_config.TextColumn("見本数"),
+                "納品実数": st.column_config.NumberColumn("納品実数", format="%d"),
                 "納品総数": st.column_config.NumberColumn("納品総数", disabled=True, format="%d"),
                 "在庫納品": st.column_config.CheckboxColumn("在庫納品", disabled=True),
                 "PL数": st.column_config.TextColumn("PL数"),
-                "単価": st.column_config.TextColumn("単価(5)"),
+                "単価": st.column_config.TextColumn("単価"),
                 "配車区分": st.column_config.SelectboxColumn("配車区分", options=["", "A便", "B便", "C便", "自社便", "宅配便"]),
                 "摘要": st.column_config.TextColumn("摘要"),
-                "専用伝票番号": st.column_config.TextColumn("伝票番号(88_9)"),
+                "伝票番号": st.column_config.TextColumn("伝票番号"),
             }
         )
         
         if st.button("💾 変更があった行だけを@pocketへ自動上書き保存する", type="primary", key="btn_save_changed_t2"):
-            changed_t2 = get_changed_rows_df(edited_t2_df, st.session_state.get("base_flat_df"))
+            recalc_t2 = sync_total_delivered(edited_t2_df)
+            changed_t2 = get_changed_rows_df(recalc_t2, st.session_state.get("base_flat_df"))
             if changed_t2.empty:
                 st.info("ℹ️ 変更が検知された行はありません。")
             else:
                 changed_rec_t2 = sorted(changed_t2["_record_idx"].astype(int).unique())
-                target_save_t2 = edited_t2_df[edited_t2_df["_record_idx"].astype(int).isin(changed_rec_t2)]
+                target_save_t2 = recalc_t2[recalc_t2["_record_idx"].astype(int).isin(changed_rec_t2)]
                 
                 success_count = 0
                 for r_idx, group_df in target_save_t2.groupby("_record_idx"):
@@ -666,7 +844,7 @@ with tab2:
                     reload_initial_data()
                     st.rerun()
 
-        df_t2_flat = edited_t2_df
+        df_t2_flat = sync_total_delivered(edited_t2_df)
 
         st.divider()
         st.subheader("🖨️ 各種出力形式の選択（PDF ＆ Excel）")
@@ -734,14 +912,14 @@ with tab2:
                         for _, row in group.iterrows():
                             row_count += 1
                             n_qty = safe_float(row.get("納品部数", 0))
-                            m_qty = safe_float(row.get("見本", 0))
+                            m_qty = safe_float(row.get("見本数", 0))
                             tanka = safe_float(row.get("単価", 0))
-                            total_qty = int(n_qty + m_qty)
+                            total_qty = int(safe_float(row.get("納品総数", n_qty + m_qty)))
                             uriage = int(total_qty * tanka)
                             
                             sum_print_qty += safe_float(row.get("印刷部数", 0))
                             sum_delivery_qty += n_qty
-                            sum_actual_qty += n_qty
+                            sum_actual_qty += safe_float(row.get("納品実数", n_qty))
                             sum_total_qty += total_qty
                             sum_uriage += uriage
 
@@ -761,11 +939,11 @@ with tab2:
                                 Paragraph(f"<b>{row.get('定価', '')}</b>", cell_right),
                                 Paragraph(f"<b>{row.get('印刷部数', '')}</b>", cell_right),
                                 Paragraph(f"<b>{row.get('納品部数', '')}</b>", cell_right),
-                                Paragraph(f"<b>{row.get('納品部数', '')}</b>", cell_right),
-                                Paragraph(f"<b>{row.get('見本', '')}</b>", cell_right),
+                                Paragraph(f"<b>{row.get('納品実数', '')}</b>", cell_right),
+                                Paragraph(f"<b>{row.get('見本数', '')}</b>", cell_right),
                                 Paragraph(f"<b>{total_qty}</b>", cell_right),
                                 Paragraph(f"<b>{row.get('単価', '')}</b>", cell_right),
-                                Paragraph(f"<b>{row.get('預かり在庫', '')}</b>", cell_right),
+                                Paragraph(f"<b>{row.get('預在庫', '')}</b>", cell_right),
                                 Paragraph(f"<b>{uriage:,}</b>", cell_right),
                                 Paragraph(f"<b>{uriage:,}</b>", cell_right),
                                 Paragraph("<b>0</b>", cell_right),
@@ -894,14 +1072,14 @@ with tab2:
                         for _, row in group.iterrows():
                             row_count += 1
                             n_qty = safe_float(row.get("納品部数", 0))
-                            m_qty = safe_float(row.get("見本", 0))
+                            m_qty = safe_float(row.get("見本数", 0))
                             tanka = safe_float(row.get("単価", 0))
-                            total_qty = int(n_qty + m_qty)
+                            total_qty = int(safe_float(row.get("納品総数", n_qty + m_qty)))
                             uriage = int(total_qty * tanka)
                             
                             sum_print_qty += safe_float(row.get("印刷部数", 0))
                             sum_delivery_qty += n_qty
-                            sum_actual_qty += n_qty
+                            sum_actual_qty += safe_float(row.get("納品実数", n_qty))
                             sum_total_qty += total_qty
                             sum_uriage += uriage
 
@@ -921,11 +1099,11 @@ with tab2:
                                 safe_float(row.get("定価", 0)),
                                 safe_float(row.get("印刷部数", 0)),
                                 safe_float(row.get("納品部数", 0)),
-                                safe_float(row.get("納品部数", 0)),
-                                safe_float(row.get("見本", 0)),
+                                safe_float(row.get("納品実数", 0)),
+                                safe_float(row.get("見本数", 0)),
                                 total_qty,
                                 tanka,
-                                safe_float(row.get("預かり在庫", 0)),
+                                safe_float(row.get("預在庫", 0)),
                                 uriage,
                                 uriage,
                                 0
@@ -1024,15 +1202,15 @@ with tab2:
                     max_slip_no = 0
                     for r in df_flat.to_dict(orient="records"):
                         if is_same_publisher(r["出版社名"], pub) and r["配車区分"] == vehicle:
-                            s_no = str(r["専用伝票番号"])
+                            s_no = str(r["伝票番号"])
                             if s_no.isdigit():
                                 max_slip_no = max(max_slip_no, int(s_no))
                     
                     current_no = max(1, max_slip_no + 1)
                     
                     for idx, row in group.iterrows():
-                        if not str(row["専用伝票番号"]).isdigit():
-                            df_t2_flat.at[idx, "専用伝票番号"] = str(current_no)
+                        if not str(row["伝票番号"]).isdigit():
+                            df_t2_flat.at[idx, "伝票番号"] = str(current_no)
                             updated_count += 1
                 
                 for r_idx, group_df in df_t2_flat.groupby("_record_idx"):
@@ -1085,7 +1263,7 @@ with tab2:
                                 Paragraph(str(item.get('納品部数', '')), slip_cell_right),
                                 Paragraph(str(item.get('PL数', '')), slip_cell_right),  
                                 Paragraph("", slip_cell_style),                         
-                                Paragraph(str(item.get('見本', '')), slip_cell_right),  
+                                Paragraph(str(item.get('見本数', '')), slip_cell_right),  
                             ]
                             page_rows.append(row_cells)
                         
