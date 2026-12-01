@@ -27,6 +27,12 @@ from reportlab.pdfbase.ttfonts import TTFont
 FIXED_PUBLISHER = "株式会社 岩波書店"  # 全角スペース表記（全角・半角スペースを吸収）
 NOUKU_OPTIONS = ["すべて", "上急", "上", "中急", "中", "下急", "下"]
 
+EDITABLE_COMPARE_COLS = [
+    "納区", "判型", "印刷部数", "受注数量", "予定日", "入品日",
+    "納品日", "刷数", "預かり在庫", "納品部数", "見本",
+    "PL数", "単価", "摘要", "専用伝票番号", "配車区分"
+]
+
 def normalize_space(text):
     """全角・半角スペースの揺れを吸収して正規化する"""
     if text is None:
@@ -100,6 +106,14 @@ def safe_float(val):
     except ValueError:
         return 0.0
 
+def _norm_cell(val):
+    if val is None or pd.isna(val):
+        return ""
+    s = str(val).strip()
+    if s.lower() in ["nan", "none", "nat"]:
+        return ""
+    return s
+
 def fetch_pocket_records(
     start_date=None,
     end_date=None,
@@ -165,17 +179,14 @@ def fetch_pocket_records(
                     item.get("Id", item.get("recordId", item.get("ResultId", rec_body.get("Id", ""))))
                 )
 
-                # 期間フィルタ（日付型／文字列ゆれ対策）
                 if not target_order_no and start_date and end_date and date_field in ["field-1", "field-52"]:
                     d_val = parse_date_safe(merged_body.get(date_field))
                     if d_val is None or not (start_date <= d_val <= end_date):
                         continue
 
-                # 出版社名フィルタ（全角・半角スペースを吸収して照合）
                 if target_publisher and not is_same_publisher(merged_body.get("field-8", ""), target_publisher):
                     continue
 
-                # 納区フィルタ（field-102 ドロップダウン単一選択）
                 if target_nouku and target_nouku != "すべて":
                     if str(merged_body.get("field-102", "")).strip() != target_nouku:
                         continue
@@ -199,43 +210,18 @@ def fetch_pocket_records(
     return []
 
 # ==========================================
-# 4. 初期データロード（デフォルト：当月の納期 field-52 ＆ 株式会社 岩波書店）
-# ==========================================
-if "api_records" not in st.session_state:
-    default_start, default_end = get_current_month_range()
-    st.session_state["api_records"] = fetch_pocket_records(
-        start_date=default_start,
-        end_date=default_end,
-        target_publisher=FIXED_PUBLISHER,
-        target_nouku="すべて",
-        date_field="field-52",
-        show_debug=True,
-    )
-
-api_records = st.session_state.get("api_records", [])
-
-# ==========================================
-# 5. タブ構成の定義
-# ==========================================
-tab1, tab2 = st.tabs([
-    "📋 タブ1: 納品管理帳作成", 
-    "📦 タブ2: 専用伝票発行"
-])
-
-# ==========================================
-# フラットデータ（明細行展開）の構築
+# フラットデータ（明細行展開）の構築・差分検知
 # ==========================================
 def build_flat_data(records):
     flat = []
     for record_idx, r in enumerate(records):
         record_id = str(r.get("_recordId", ""))
-        
         pocket_url = f"{POCKET_BASE_URL}/apps/{APP_ID}/records/{record_id}/edit" if record_id and record_id != "None" else ""
         
         h_ord_no = str(r.get("field-2", ""))
         h_ord_date = parse_date_safe(r.get("field-1"))
         h_due_date = parse_date_safe(r.get("field-52"))
-        h_nouku = str(r.get("field-102", ""))  # 納区 (field-102)
+        h_nouku = str(r.get("field-102", ""))
         h_pub = str(r.get("field-8", ""))
         h_title = str(r.get("field-13", ""))
         h_format = str(r.get("field-23", ""))
@@ -245,8 +231,8 @@ def build_flat_data(records):
         h_qty = str(r.get("field-4", ""))
         h_tanka = str(r.get("field-5", ""))
         h_price = str(r.get("field-20", ""))
-        h_shusu = str(r.get("field-28", ""))    # 刷数 (field-28)
-        h_shukai = str(r.get("field-96", ""))   # 刷回 (field-96) - 自動計算
+        h_shusu = str(r.get("field-28", ""))
+        h_shukai = str(r.get("field-96", ""))
         h_deposit = str(r.get("field-81", ""))
         
         if h_nouku.lower() in ["nan", "none", ""]:
@@ -287,7 +273,6 @@ def build_flat_data(records):
             total_delivered = int(n_qty_val + m_qty_val)
 
             flat.append({
-                "更新": False,
                 "@pocket詳細": pocket_url,
                 "_record_idx": record_idx,
                 "_sub_idx": i,
@@ -322,7 +307,72 @@ def build_flat_data(records):
             })
     return flat
 
+def get_changed_rows_df(edited_df, base_df):
+    """初期基準データ(base_df)と比較し、変更があった行だけを含むDataFrameを返す"""
+    if edited_df is None or edited_df.empty:
+        return pd.DataFrame()
+    if base_df is None or base_df.empty:
+        return edited_df.copy()
+
+    base_lookup = {}
+    for _, brow in base_df.iterrows():
+        key = (int(brow["_record_idx"]), int(brow["_sub_idx"]))
+        base_lookup[key] = brow
+
+    changed_indices = []
+    for idx, row in edited_df.iterrows():
+        key = (int(row["_record_idx"]), int(row["_sub_idx"]))
+        brow = base_lookup.get(key)
+        if brow is None:
+            changed_indices.append(idx)
+            continue
+
+        row_changed = False
+        for col in EDITABLE_COMPARE_COLS:
+            if col in row and col in brow:
+                if _norm_cell(row[col]) != _norm_cell(brow[col]):
+                    row_changed = True
+                    break
+        if row_changed:
+            changed_indices.append(idx)
+
+    if not changed_indices:
+        return pd.DataFrame()
+    return edited_df.loc[changed_indices].copy()
+
+# ==========================================
+# 4. 初期データロード
+# ==========================================
+def reload_initial_data(start_date=None, end_date=None, target_nouku="すべて", date_field="field-52"):
+    if start_date is None or end_date is None:
+        start_date, end_date = get_current_month_range()
+    records = fetch_pocket_records(
+        start_date=start_date,
+        end_date=end_date,
+        target_publisher=FIXED_PUBLISHER,
+        target_nouku=target_nouku,
+        date_field=date_field,
+        show_debug=True,
+    )
+    st.session_state["api_records"] = records
+    base_df = pd.DataFrame(build_flat_data(records))
+    st.session_state["base_flat_df"] = base_df
+
+if "api_records" not in st.session_state:
+    reload_initial_data()
+
+api_records = st.session_state.get("api_records", [])
 df_flat = pd.DataFrame(build_flat_data(api_records))
+if "base_flat_df" not in st.session_state:
+    st.session_state["base_flat_df"] = df_flat.copy()
+
+# ==========================================
+# 5. タブ構成の定義
+# ==========================================
+tab1, tab2 = st.tabs([
+    "📋 タブ1: 納品管理帳作成", 
+    "📦 タブ2: 専用伝票発行"
+])
 
 # ==========================================
 # 共通の保存処理ヘルパー関数
@@ -429,13 +479,11 @@ with tab1:
         
         if st.button("🔄 検索実行", type="primary", key="btn_s1"):
             with st.spinner("@ポケットからデータを取得中..."):
-                st.session_state["api_records"] = fetch_pocket_records(
-                    start_date=t1_start, 
-                    end_date=t1_end, 
-                    target_publisher=FIXED_PUBLISHER,
+                reload_initial_data(
+                    start_date=t1_start,
+                    end_date=t1_end,
                     target_nouku=selected_nouku,
                     date_field=target_date_field,
-                    show_debug=True,
                 )
             st.rerun()
 
@@ -457,7 +505,6 @@ with tab1:
             key="grid_flat_main",
             use_container_width=True,
             column_config={
-                "更新": st.column_config.CheckboxColumn("更新", required=True),
                 "@pocket詳細": st.column_config.LinkColumn("🔗 @pocket編集", display_text="📝 編集画面を開く"),
                 "_record_idx": None, "_sub_idx": None, "_id_90": None, "_id_88": None,
                 "受注番号": st.column_config.TextColumn("受注番号", disabled=True),
@@ -490,13 +537,17 @@ with tab1:
         )
         
         st.divider()
-        if st.button("💾 チェックを入れたデータをデータベースに一括上書き保存する", type="primary", key="btn_save_checked"):
-            checked_rows = edited_flat_df[edited_flat_df["更新"] == True]
-            if checked_rows.empty:
-                st.warning("⚠️ 保存する行の「更新」チェックボックスにチェックを入れてください。")
+        if st.button("💾 変更があった行だけを@pocketへ自動上書き保存する", type="primary", key="btn_save_changed_t1"):
+            changed_rows = get_changed_rows_df(edited_flat_df, st.session_state.get("base_flat_df"))
+            if changed_rows.empty:
+                st.info("ℹ️ 変更が検知された行はありません。")
             else:
+                changed_rec_indices = sorted(changed_rows["_record_idx"].astype(int).unique())
+                # 変更があったレコードに属する全明細行を対象にする
+                target_save_df = edited_flat_df[edited_flat_df["_record_idx"].astype(int).isin(changed_rec_indices)]
+                
                 success_count = 0
-                for r_idx, group_df in checked_rows.groupby("_record_idx"):
+                for r_idx, group_df in target_save_df.groupby("_record_idx"):
                     r_idx = int(r_idx)
                     original_rec = api_records[r_idx]
                     record_id = original_rec.get("_recordId")
@@ -510,14 +561,12 @@ with tab1:
                         st.error(f"❌ 書き戻しエラー (ID: {record_id}): {err_msg}")
                 
                 if success_count > 0:
-                    st.success(f"✅ {success_count} 件のレコードを正常に上書き保存しました！")
-                    st.session_state["api_records"] = fetch_pocket_records(
+                    st.success(f"✅ 変更があった {len(changed_rows)} 行（{success_count} 件のレコード）を上書き保存しました！")
+                    reload_initial_data(
                         start_date=t1_start,
                         end_date=t1_end,
-                        target_publisher=FIXED_PUBLISHER,
                         target_nouku=selected_nouku,
                         date_field=target_date_field,
-                        show_debug=True,
                     )
                     st.rerun()
     else:
@@ -559,7 +608,6 @@ with tab2:
             key="grid_t2_edit",
             use_container_width=True,
             column_config={
-                "更新": st.column_config.CheckboxColumn("更新", required=True),
                 "@pocket詳細": st.column_config.LinkColumn("🔗 @pocket編集", display_text="📝 編集画面を開く"),
                 "_record_idx": None, "_sub_idx": None, "_id_90": None, "_id_88": None,
                 "受注番号": st.column_config.TextColumn("受注番号", disabled=True),
@@ -591,13 +639,16 @@ with tab2:
             }
         )
         
-        if st.button("💾 タブ2の変更内容を@pocketに書き戻す", type="primary", key="btn_save_t2"):
-            checked_t2 = edited_t2_df[edited_t2_df["更新"] == True]
-            if checked_t2.empty:
-                st.warning("⚠️ 書き戻す行の更新チェックボックスにチェックを入れてください。")
+        if st.button("💾 変更があった行だけを@pocketへ自動上書き保存する", type="primary", key="btn_save_changed_t2"):
+            changed_t2 = get_changed_rows_df(edited_t2_df, st.session_state.get("base_flat_df"))
+            if changed_t2.empty:
+                st.info("ℹ️ 変更が検知された行はありません。")
             else:
+                changed_rec_t2 = sorted(changed_t2["_record_idx"].astype(int).unique())
+                target_save_t2 = edited_t2_df[edited_t2_df["_record_idx"].astype(int).isin(changed_rec_t2)]
+                
                 success_count = 0
-                for r_idx, group_df in checked_t2.groupby("_record_idx"):
+                for r_idx, group_df in target_save_t2.groupby("_record_idx"):
                     r_idx = int(r_idx)
                     original_rec = api_records[r_idx]
                     record_id = original_rec.get("_recordId")
@@ -611,15 +662,8 @@ with tab2:
                         st.error(f"❌ タブ2書き戻しエラー (ID: {record_id}): {err_msg}")
                 
                 if success_count > 0:
-                    st.success(f"✅ {success_count} 件のデータを@pocketへ正常に書き戻しました！")
-                    default_start, default_end = get_current_month_range()
-                    st.session_state["api_records"] = fetch_pocket_records(
-                        start_date=default_start,
-                        end_date=default_end,
-                        target_publisher=FIXED_PUBLISHER,
-                        date_field="field-52",
-                        show_debug=True,
-                    )
+                    st.success(f"✅ 変更があった {len(changed_t2)} 行（{success_count} 件のレコード）を@pocketへ正常に書き戻しました！")
+                    reload_initial_data()
                     st.rerun()
 
         df_t2_flat = edited_t2_df
