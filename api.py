@@ -114,7 +114,7 @@ JP_FONT, JP_FONT_BOLD = register_jp_fonts()
 # 1. ページ基本設定
 # ==========================================
 st.set_page_config(page_title="製本・納品管理システム", layout="wide")
-st.title("📊 岩波書店様 納品管理帳・専用伝票印刷")
+st.title("📊 岩波書店様 納品管理帳・専用伝票")
 
 # ==========================================
 # 2. Secrets設定
@@ -189,7 +189,7 @@ def mmdd_to_date(val, default_year=None):
     return None
 
 def mmdd_to_api_str(val, default_year=None):
-    """'MM/DD' 手入力を @pocket 保存用の 'YYYY-MM-DD' 文字列に変換する"""
+    """'MM/DD' 手入力を DB 保存用の 'YYYY-MM-DD' 文字列に変換する"""
     d = mmdd_to_date(val, default_year=default_year)
     return d.strftime("%Y-%m-%d") if d is not None else ""
 
@@ -590,8 +590,8 @@ if "base_flat_df" not in st.session_state:
 # 5. タブ構成の定義
 # ==========================================
 tab1, tab2 = st.tabs([
-    "📋 タブ1: 納品管理帳作成", 
-    "📦 タブ2: 専用伝票発行"
+    "📋 タブ1: 納品管理帳作成準備", 
+    "📦 タブ2: 納品管理帳/専用伝票発行"
 ])
 
 # ==========================================
@@ -1016,10 +1016,10 @@ def build_schedule_xlsx_bytes(df_flat_target, target_mmdd_str, target_date_str):
     return excel_buffer.getvalue()
 
 # ==========================================
-# タブ1：納品管理帳
+# タブ1：納品管理帳準備
 # ==========================================
 with tab1:
-    st.header("📋 納品管理帳")
+    st.header("📋 納品管理帳準備")
     
     with st.expander("🔍 検索条件の変更・絞り込み", expanded=True):
         search_date_type = st.radio(
@@ -1074,7 +1074,7 @@ with tab1:
         if existing_sub_count > 0:
             st.warning(f"⚠️ サブテーブル（field-88 / field-89）に既存データが入っている行が **{existing_sub_count} 行** あります。保存時はサブテーブルID（recordSubId / Id）を保持して更新します。")
 
-        save_clicked_t1 = st.button("💾 変更があった行だけを@pocketへ自動上書き保存する", type="primary", key="btn_save_changed_t1")
+        save_clicked_t1 = st.button("💾 変更があった行だけをDBへ自動上書き保存する", type="primary", key="btn_save_changed_t1")
 
         st.markdown(
             """
@@ -1175,14 +1175,14 @@ with tab1:
 # タブ2：納品日一致抽出 → 納品管理帳（PDF/Excel）＆ 専用伝票
 # ==========================================
 with tab2:
-    st.header("📦 納品管理帳・専用伝票出力（タブ1 納品日一致抽出）")
+    st.header("📦 納品管理帳・専用伝票出力")
 
     source_t1_df = st.session_state.get("latest_t1_df", df_flat)
 
     col_t2_1, col_t2_2 = st.columns(2)
     with col_t2_1:
         t2_date_input_str = st.text_input(
-            "対象納品日を指定 月/日（タブ1の納品日と一致）",
+            "納品管理帳対象の納品日を指定 月/日",
             value=format_to_mmdd(date.today()),
             placeholder="12/02",
             key="target_nouhin_date_mmdd"
@@ -1254,7 +1254,7 @@ with tab2:
             }
         )
 
-        if st.button("💾 変更があった行だけを@pocketへ自動上書き保存する", type="primary", key="btn_save_changed_t2"):
+        if st.button("💾 変更があった行だけをDBへ自動上書き保存する", type="primary", key="btn_save_changed_t2"):
             recalc_t2 = sync_total_delivered(edited_t2_df)
             changed_t2 = get_changed_rows_df(recalc_t2, st.session_state.get("base_flat_df"))
             if changed_t2.empty:
@@ -1278,14 +1278,14 @@ with tab2:
                         st.error(f"❌ タブ2書き戻しエラー (ID: {record_id}): {err_msg}")
                 
                 if success_count > 0:
-                    st.success(f"✅ 変更があった {len(changed_t2)} 行（{success_count} 件のレコード）を@pocketへ正常に書き戻しました！")
+                    st.success(f"✅ 変更があった {len(changed_t2)} 行（{success_count} 件のレコード）をDBへ正常に書き戻しました！")
                     reload_initial_data()
                     st.rerun()
 
         df_t2_flat = sync_total_delivered(edited_t2_df)
 
         st.divider()
-        st.subheader("🖨️ 納品管理帳（PDF / きれいなExcel・1クリック出力）＆ 専用伝票 出力")
+        st.subheader("🖨️ 納品管理帳（PDF / Excel）＆ 専用伝票 出力")
         
         output_format = st.radio("納品管理帳の出力形式を選択してください", ["PDFで出力する", "Excel (.xlsx) で出力する"], horizontal=True, key="out_fmt_select")
         
@@ -1367,7 +1367,7 @@ with tab2:
                         continue
                     save_group_to_pocket(group_df, original_rec, record_id)
 
-                st.success("🔒 番号死守ガード適用 ＆ @pocket自動保存完了")
+                st.success("🔒 番号死守ガード適用 ＆ DB自動保存完了")
                 
                 is_test_mode = "テスト用" in print_mode
                 buffer_slip = io.BytesIO()
