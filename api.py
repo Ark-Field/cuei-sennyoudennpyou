@@ -726,11 +726,19 @@ with tab1:
         if existing_sub_count > 0:
             st.warning(f"⚠️ サブテーブル（field-88 / field-89）に既存データが入っている行が **{existing_sub_count} 行** あります。保存時はサブテーブルID（recordSubId / Id）を保持して更新します。")
 
+        # 明細グリッド上部へ保存ボタンを配置
+        save_clicked_t1 = st.button("💾 変更があった行だけを@pocketへ自動上書き保存する", type="primary", key="btn_save_changed_t1")
+
         st.markdown(
             """
             <style>
             [data-testid="stDataFrame"] {
-                font-size: 12px;
+                font-size: 11px;
+            }
+            [data-testid="stDataFrame"] th,
+            [data-testid="stDataFrame"] td {
+                padding-left: 2px !important;
+                padding-right: 2px !important;
             }
             </style>
             """,
@@ -741,42 +749,41 @@ with tab1:
             df_flat_filtered,
             num_rows="fixed",
             key="grid_flat_main",
-            use_container_width=True,
+            use_container_width=False,
             height=1200,
             column_order=DISPLAY_COLUMN_ORDER,
             column_config={
-                "詳細": st.column_config.LinkColumn("詳細", display_text="開く", width="small"),
+                "詳細": st.column_config.LinkColumn("詳細", display_text="開", width=36),
                 "_record_idx": None, "_sub_idx": None, "_id_90": None, "_id_88": None, "_id_89": None,
                 "_has_existing_sub": None,
                 "受注日": None, "予定日": None, "入品日": None, "配車区分": None, "出版社名": None,
-                "納期": st.column_config.TextColumn("納期", disabled=True, width="small"),
-                "納区": st.column_config.SelectboxColumn("納区", options=["", "上急", "上", "中急", "中", "下急", "下"], width="small"),
-                "受番号": st.column_config.TextColumn("受番号", disabled=True, width="small"),
-                "ISBN": st.column_config.TextColumn("ISBN", disabled=True, width="small"),
-                "判型": st.column_config.TextColumn("判型", width="small"),
-                "書名": st.column_config.TextColumn("書名", disabled=True, width="large"),
-                "刷数": st.column_config.TextColumn("刷数", width="small"),
-                "刷回": st.column_config.TextColumn("刷回", disabled=True, width="small"),
-                "定価": st.column_config.TextColumn("定価", disabled=True, width="small"),
-                "印刷部数": st.column_config.TextColumn("印刷部数", width="small"),
-                "受注数量": st.column_config.TextColumn("受注数量", width="small"),
-                "納品部数": st.column_config.TextColumn("納品部数", width="small"),
-                "見本数": st.column_config.TextColumn("見本数", width="small"),
-                "納品実数": st.column_config.NumberColumn("納品実数", format="%d", width="small"),
-                "納品総数": st.column_config.NumberColumn("納品総数", format="%d", disabled=True, width="small"),
-                "納品日": st.column_config.TextColumn("納品日", width="small"),
-                "見本日": st.column_config.TextColumn("見本日", width="small"),
-                "単価": st.column_config.TextColumn("単価", width="small"),
-                "預在庫": st.column_config.TextColumn("預在庫", width="small"),
-                "在庫納品": st.column_config.CheckboxColumn("在庫納品", disabled=True, width="small"),
-                "摘要": st.column_config.TextColumn("摘要", width="small"),
-                "PL数": st.column_config.TextColumn("PL数", width="small"),
-                "伝票番号": st.column_config.TextColumn("伝票番号", width="small"),
+                "納期": st.column_config.TextColumn("納期", disabled=True, width=42),
+                "納区": st.column_config.SelectboxColumn("納区", options=["", "上急", "上", "中急", "中", "下急", "下"], width=38),
+                "受番号": st.column_config.TextColumn("受番", disabled=True, width=42),
+                "ISBN": st.column_config.TextColumn("ISBN", disabled=True, width=44),
+                "判型": st.column_config.TextColumn("判型", width=36),
+                "書名": st.column_config.TextColumn("書名", disabled=True, width=105),
+                "刷数": st.column_config.TextColumn("刷数", width=34),
+                "刷回": st.column_config.TextColumn("刷回", disabled=True, width=34),
+                "定価": st.column_config.TextColumn("定価", disabled=True, width=38),
+                "印刷部数": st.column_config.TextColumn("印部", width=40),
+                "受注数量": st.column_config.TextColumn("受数", width=40),
+                "納品部数": st.column_config.TextColumn("納部", width=40),
+                "見本数": st.column_config.TextColumn("見数", width=36),
+                "納品実数": st.column_config.NumberColumn("納実", format="%d", width=40),
+                "納品総数": st.column_config.NumberColumn("納総", format="%d", disabled=True, width=40),
+                "納品日": st.column_config.TextColumn("納日", width=42),
+                "見本日": st.column_config.TextColumn("見日", width=42),
+                "単価": st.column_config.TextColumn("単価", width=38),
+                "預在庫": st.column_config.TextColumn("預在", width=38),
+                "在庫納品": st.column_config.CheckboxColumn("在納", disabled=True, width=34),
+                "摘要": st.column_config.TextColumn("摘要", width=44),
+                "PL数": st.column_config.TextColumn("PL", width=34),
+                "伝票番号": st.column_config.TextColumn("伝番", width=42),
             }
         )
-        
-        st.divider()
-        if st.button("💾 変更があった行だけを@pocketへ自動上書き保存する", type="primary", key="btn_save_changed_t1"):
+
+        if save_clicked_t1:
             recalc_df = sync_total_delivered(edited_flat_df)
             changed_rows = get_changed_rows_df(recalc_df, st.session_state.get("base_flat_df"))
             if changed_rows.empty:
