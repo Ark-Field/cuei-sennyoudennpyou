@@ -714,7 +714,7 @@ def save_group_to_pocket(group_df, original_rec, record_id):
         return False, str(ex)
 
 # ==========================================
-# 帳票バイト生成関数（PDF / Excel 1クリック出力用）
+# 帳票バイト生成関数（納品管理帳 PDF / Excel 1クリック出力用）
 # ==========================================
 def build_schedule_pdf_bytes(df_flat_target, target_mmdd_str, target_date_str):
     buffer_sch = io.BytesIO()
@@ -1316,13 +1316,31 @@ with tab2:
                 )
 
         with col_out2:
-            st.markdown("##### 🖨️ 専用伝票出力モード選択")
+            st.markdown("##### 🖨️ 専用伝票出力（A4縦・100%実寸座標固定）")
             print_mode = st.radio(
-                "印刷環境を選択してください", 
-                ["【本番用】専用伝票サイズ（17cm×12cm）", "【テスト用】A4縦に実寸大＋外枠でテスト印刷"], 
+                "印刷モードを選択してください（いずれもA4縦・倍率100%で印刷）", 
+                ["【本番用】A4座標固定・枠線なし（VP-D1800 単票差し込み）", "【テスト用】A4座標固定・赤枠グリッド付き（普通紙テスト用）"], 
                 horizontal=False, 
                 key="slip_print_mode"
             )
+
+            col_adj1, col_adj2 = st.columns(2)
+            with col_adj1:
+                slip_offset_x = st.number_input(
+                    "↔ 左右位置調整 (mm) [+で右 / -で左]",
+                    value=-2.0,
+                    step=0.5,
+                    format="%.1f",
+                    key="slip_offset_x_mm"
+                )
+            with col_adj2:
+                slip_offset_y = st.number_input(
+                    "↕ 上下位置調整 (mm) [+で下 / -で上]",
+                    value=31.8,
+                    step=0.5,
+                    format="%.1f",
+                    key="slip_offset_y_mm"
+                )
             
             if st.button("🚀 【専用伝票】PDFを生成する", type="primary", key="btn_generate_slips"):
                 grouped = df_t2_flat.groupby(["出版社名", "配車区分"])
@@ -1352,14 +1370,15 @@ with tab2:
                 st.success("🔒 番号死守ガード適用 ＆ @pocket自動保存完了")
                 
                 is_test_mode = "テスト用" in print_mode
-                slip_page_size = A4 if is_test_mode else (170 * mm, 120 * mm)
+                buffer_slip = io.BytesIO()
                 
+                # 本番・テストともに A4 座標固定（100%印刷）で出力し、2枚目以降も同一座標に配置
                 doc_slip = SimpleDocTemplate(
-                    buffer_slip := io.BytesIO(), 
-                    pagesize=slip_page_size, 
-                    leftMargin=-2 * mm,  
-                    rightMargin=5 * mm, 
-                    topMargin=31.8 * mm,  
+                    buffer_slip, 
+                    pagesize=A4, 
+                    leftMargin=slip_offset_x * mm,  
+                    rightMargin=0 * mm, 
+                    topMargin=slip_offset_y * mm,  
                     bottomMargin=0 * mm
                 )
                 story_slip = []
@@ -1420,7 +1439,11 @@ with tab2:
                 doc_slip.build(story_slip)
                 buffer_slip.seek(0)
                 
-                label_name = "📥 専用伝票PDFをダウンロード [A4テスト印刷モード]" if is_test_mode else "📥 専用伝票PDFをダウンロード [専用伝票サイズ]"
+                label_name = (
+                    f"📥 専用伝票PDFをダウンロード [A4テスト枠あり / X:{slip_offset_x:.1f}mm, Y:{slip_offset_y:.1f}mm]"
+                    if is_test_mode
+                    else f"📥 専用伝票PDFをダウンロード [A4本番枠なし / X:{slip_offset_x:.1f}mm, Y:{slip_offset_y:.1f}mm]"
+                )
                 st.download_button(
                     label=label_name,
                     data=buffer_slip,
