@@ -22,7 +22,7 @@ from reportlab.pdfbase import pdfmetrics
 from reportlab.pdfbase.ttfonts import TTFont
 
 # ==========================================
-# 0. 定数・日本語フォント（NotoSansJP）の登録関数
+# 0. 定数・日本語フォント（NotoSansJP / NotoSansJP-Bold）の登録関数
 # ==========================================
 FIXED_PUBLISHER = "株式会社 岩波書店"  # 全角スペース表記（全角・半角スペースを吸収）
 NOUKU_OPTIONS = ["すべて", "上急", "上", "中急", "中", "下急", "下"]
@@ -60,23 +60,55 @@ def get_current_month_range():
     last_day = today.replace(day=last_day_num)
     return first_day, last_day
 
-def register_jp_font():
-    font_paths = [
+def register_jp_fonts():
+    regular_paths = [
         "NotoSansJP-Regular.ttf",
         "fonts/NotoSansJP-Regular.ttf",
         "/usr/share/fonts/opentype/noto/NotoSansJP-Regular.ttf",
-        "/usr/share/fonts/truetype/noto/NotoSansJP-Regular.ttf"
+        "/usr/share/fonts/truetype/noto/NotoSansJP-Regular.ttf",
     ]
-    for path in font_paths:
+    bold_paths = [
+        "NotoSansJP-Bold.ttf",
+        "fonts/NotoSansJP-Bold.ttf",
+        "/usr/share/fonts/opentype/noto/NotoSansJP-Bold.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSansJP-Bold.ttf",
+    ]
+
+    reg_font = "Helvetica"
+    for path in regular_paths:
         if os.path.exists(path):
             try:
                 pdfmetrics.registerFont(TTFont("NotoSansJP", path))
-                return "NotoSansJP"
+                reg_font = "NotoSansJP"
+                break
             except Exception:
                 pass
-    return "Helvetica"
 
-JP_FONT = register_jp_font()
+    bold_font = reg_font
+    for path in bold_paths:
+        if os.path.exists(path):
+            try:
+                pdfmetrics.registerFont(TTFont("NotoSansJP-Bold", path))
+                bold_font = "NotoSansJP-Bold"
+                break
+            except Exception:
+                pass
+
+    if reg_font == "NotoSansJP":
+        try:
+            pdfmetrics.registerFontFamily(
+                "NotoSansJP",
+                normal="NotoSansJP",
+                bold=bold_font,
+                italic="NotoSansJP",
+                boldItalic=bold_font,
+            )
+        except Exception:
+            pass
+
+    return reg_font, bold_font
+
+JP_FONT, JP_FONT_BOLD = register_jp_fonts()
 
 # ==========================================
 # 1. ページ基本設定
@@ -953,16 +985,16 @@ with tab2:
                     story_sch = []
                     
                     styles = getSampleStyleSheet()
-                    title_style = ParagraphStyle('JpTitle', parent=styles['Heading1'], fontName=JP_FONT, fontSize=14, leading=18, alignment=1)
+                    title_style = ParagraphStyle('JpTitle', parent=styles['Heading1'], fontName=JP_FONT_BOLD, fontSize=14, leading=18, alignment=1)
                     
-                    # 4文字項目名でも折り返さないヘッダースタイル＋太字明細スタイル
-                    header_cell_style = ParagraphStyle('JpHeaderBold', parent=styles['Normal'], fontName=JP_FONT, fontSize=7.0, leading=8.5, alignment=1)
-                    cell_bold_left = ParagraphStyle('JpCellBL', parent=styles['Normal'], fontName=JP_FONT, fontSize=8.5, leading=11, alignment=0)
-                    cell_bold_center = ParagraphStyle('JpCellBC', parent=styles['Normal'], fontName=JP_FONT, fontSize=8.5, leading=11, alignment=1)
-                    cell_bold_right = ParagraphStyle('JpCellBR', parent=styles['Normal'], fontName=JP_FONT, fontSize=8.5, leading=11, alignment=2)
-                    footer_left_style = ParagraphStyle('FooterLeft', parent=styles['Normal'], fontName=JP_FONT, fontSize=8.0, leading=10.5, alignment=0)
+                    # NotoSansJP-Bold を使用したヘッダー・明細スタイル（4文字項目名も1行で収まるサイズ）
+                    header_cell_style = ParagraphStyle('JpHeaderBold', parent=styles['Normal'], fontName=JP_FONT_BOLD, fontSize=7.0, leading=8.5, alignment=1)
+                    cell_bold_left = ParagraphStyle('JpCellBL', parent=styles['Normal'], fontName=JP_FONT_BOLD, fontSize=8.5, leading=11, alignment=0)
+                    cell_bold_center = ParagraphStyle('JpCellBC', parent=styles['Normal'], fontName=JP_FONT_BOLD, fontSize=8.5, leading=11, alignment=1)
+                    cell_bold_right = ParagraphStyle('JpCellBR', parent=styles['Normal'], fontName=JP_FONT_BOLD, fontSize=8.5, leading=11, alignment=2)
+                    footer_left_style = ParagraphStyle('FooterLeft', parent=styles['Normal'], fontName=JP_FONT_BOLD, fontSize=8.0, leading=10.5, alignment=0)
 
-                    story_sch.append(Paragraph(f"<b>納品管理帳 【納品日: {target_mmdd_str}（{target_date_str}）】</b>", title_style))
+                    story_sch.append(Paragraph(f"納品管理帳 【納品日: {target_mmdd_str}（{target_date_str}）】", title_style))
                     story_sch.append(Spacer(1, 4*mm))
                     
                     header_labels = [
@@ -973,7 +1005,7 @@ with tab2:
 
                     groups = list(df_t2_flat.groupby(["出版社名", "配車区分"]))
                     for idx, ((pub, vehicle), group) in enumerate(groups):
-                        header_row = [Paragraph(f"<b>{h}</b>", header_cell_style) for h in header_labels]
+                        header_row = [Paragraph(h, header_cell_style) for h in header_labels]
                         table_data = [header_row]
                         
                         sum_print_qty = 0
@@ -1003,22 +1035,22 @@ with tab2:
                             n_date_str = format_to_mmdd(row.get("納品日", ""))
 
                             table_data.append([
-                                Paragraph(f"<b>{n_date_str}</b>", cell_bold_center),
-                                Paragraph(f"<b>{row.get('判型', '')}</b>", cell_bold_center),
-                                Paragraph(f"<b>{row.get('ISBN', '')}</b>", cell_bold_center),
-                                Paragraph(f"<b>{row.get('書名', '')}</b>", cell_bold_left),
-                                Paragraph(f"<b>{inkai_str}</b>", cell_bold_center),
-                                Paragraph(f"<b>{row.get('定価', '')}</b>", cell_bold_right),
-                                Paragraph(f"<b>{row.get('印刷部数', '')}</b>", cell_bold_right),
-                                Paragraph(f"<b>{row.get('納品部数', '')}</b>", cell_bold_right),
-                                Paragraph(f"<b>{row.get('納品実数', '')}</b>", cell_bold_right),
-                                Paragraph(f"<b>{row.get('見本数', '')}</b>", cell_bold_right),
-                                Paragraph(f"<b>{total_qty}</b>", cell_bold_right),
-                                Paragraph(f"<b>{row.get('単価', '')}</b>", cell_bold_right),
-                                Paragraph(f"<b>{row.get('預在庫', '')}</b>", cell_bold_right),
-                                Paragraph(f"<b>{uriage:,}</b>", cell_bold_right),
-                                Paragraph(f"<b>{uriage:,}</b>", cell_bold_right),
-                                Paragraph("<b>0</b>", cell_bold_right),
+                                Paragraph(n_date_str, cell_bold_center),
+                                Paragraph(str(row.get('判型', '')), cell_bold_center),
+                                Paragraph(str(row.get('ISBN', '')), cell_bold_center),
+                                Paragraph(str(row.get('書名', '')), cell_bold_left),
+                                Paragraph(inkai_str, cell_bold_center),
+                                Paragraph(str(row.get('定価', '')), cell_bold_right),
+                                Paragraph(str(row.get('印刷部数', '')), cell_bold_right),
+                                Paragraph(str(row.get('納品部数', '')), cell_bold_right),
+                                Paragraph(str(row.get('納品実数', '')), cell_bold_right),
+                                Paragraph(str(row.get('見本数', '')), cell_bold_right),
+                                Paragraph(str(total_qty), cell_bold_right),
+                                Paragraph(str(row.get('単価', '')), cell_bold_right),
+                                Paragraph(str(row.get('預在庫', '')), cell_bold_right),
+                                Paragraph(f"{uriage:,}", cell_bold_right),
+                                Paragraph(f"{uriage:,}", cell_bold_right),
+                                Paragraph("0", cell_bold_right),
                             ])
                         
                         while row_count < 20:
@@ -1026,21 +1058,21 @@ with tab2:
                             table_data.append([Paragraph("", cell_bold_left) for _ in range(16)])
                         
                         footer_row = [
-                            Paragraph("<b>合計</b>", cell_bold_center),
+                            Paragraph("合計", cell_bold_center),
                             Paragraph("", cell_bold_left),
                             Paragraph("", cell_bold_left),
                             Paragraph("", cell_bold_left),
                             Paragraph("", cell_bold_left),
                             Paragraph("", cell_bold_left),
-                            Paragraph(f"<b>{sum_print_qty:,.0f}</b>", cell_bold_right),
-                            Paragraph(f"<b>{sum_delivery_qty:,.0f}</b>", cell_bold_right),
-                            Paragraph(f"<b>{sum_actual_qty:,.0f}</b>", cell_bold_right),
+                            Paragraph(f"{sum_print_qty:,.0f}", cell_bold_right),
+                            Paragraph(f"{sum_delivery_qty:,.0f}", cell_bold_right),
+                            Paragraph(f"{sum_actual_qty:,.0f}", cell_bold_right),
                             Paragraph("", cell_bold_left),
-                            Paragraph(f"<b>{sum_total_qty:,.0f}</b>", cell_bold_right),
+                            Paragraph(f"{sum_total_qty:,.0f}", cell_bold_right),
                             Paragraph("", cell_bold_left),
                             Paragraph("", cell_bold_left),
-                            Paragraph(f"<b>{sum_uriage:,.0f}</b>", cell_bold_right),
-                            Paragraph(f"<b>{sum_uriage:,.0f}</b>", cell_bold_right),
+                            Paragraph(f"{sum_uriage:,.0f}", cell_bold_right),
+                            Paragraph(f"{sum_uriage:,.0f}", cell_bold_right),
                             Paragraph("", cell_bold_left),
                         ]
                         table_data.append(footer_row)
@@ -1064,7 +1096,7 @@ with tab2:
                         
                         story_sch.append(schedule_table)
                         story_sch.append(Spacer(1, 1.5*mm))
-                        story_sch.append(Paragraph("<b>(株)中永製本所</b>", footer_left_style))
+                        story_sch.append(Paragraph("(株)中永製本所", footer_left_style))
                         story_sch.append(Spacer(1, 3*mm))
                         
                         if idx < len(groups) - 1:
