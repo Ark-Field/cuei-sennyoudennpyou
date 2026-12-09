@@ -1316,10 +1316,10 @@ with tab2:
                 )
 
         with col_out2:
-            st.markdown("##### 🖨️ 専用伝票出力（A4縦・100%実寸座標固定）")
+            st.markdown("##### 🖨️ 専用伝票出力（182×130mm・0mm基準・8pt）")
             print_mode = st.radio(
-                "印刷モードを選択してください（いずれもA4縦・倍率100%で印刷）", 
-                ["【本番用】A4座標固定・枠線なし（VP-D1800 単票差し込み）", "【テスト用】A4座標固定・赤枠グリッド付き（普通紙テスト用）"], 
+                "印刷モードを選択してください（182×130mm・倍率100%で印刷）", 
+                ["【本番用】182×130mm 座標固定・枠線なし（単票差し込み）", "【テスト用】182×130mm 座標固定・赤枠グリッド付き（普通紙テスト用）"], 
                 horizontal=False, 
                 key="slip_print_mode"
             )
@@ -1327,16 +1327,16 @@ with tab2:
             col_adj1, col_adj2 = st.columns(2)
             with col_adj1:
                 slip_offset_x = st.number_input(
-                    "↔ 左右位置調整 (mm) [+で右 / -で左]",
-                    value=-2.0,
+                    "↔ 左右位置微調整 (mm) [+で右 / -で左]",
+                    value=0.0,
                     step=0.5,
                     format="%.1f",
                     key="slip_offset_x_mm"
                 )
             with col_adj2:
                 slip_offset_y = st.number_input(
-                    "↕ 上下位置調整 (mm) [+で下 / -で上]",
-                    value=31.8,
+                    "↕ 上下位置微調整 (mm) [+で下 / -で上]",
+                    value=0.0,
                     step=0.5,
                     format="%.1f",
                     key="slip_offset_y_mm"
@@ -1371,21 +1371,57 @@ with tab2:
                 
                 is_test_mode = "テスト用" in print_mode
                 buffer_slip = io.BytesIO()
-                
-                # 本番・テストともに A4 座標固定（100%印刷）で出力し、2枚目以降も同一座標に配置
+
+                # 用紙サイズ: 182mm × 130mm（0mmベース + 微調整オフセット）
+                # 納品日ヘッダー上端: 用紙上から 28.0mm
+                # 明細1行目開始位置: 用紙上から 42.0mm（28.0mm + 6.5mm[日付行高] + 7.5mm[間隔] = 42.0mm）
+                SLIP_PAGE_SIZE = (182 * mm, 130 * mm)
+                DATE_TOP_MM = 28.0
+                DATE_ROW_H_MM = 6.5
+                DETAIL_TOP_MM = 42.0
+                GAP_BEFORE_DETAIL_MM = max(0.0, DETAIL_TOP_MM - (DATE_TOP_MM + DATE_ROW_H_MM))
+
                 doc_slip = SimpleDocTemplate(
-                    buffer_slip, 
-                    pagesize=A4, 
-                    leftMargin=slip_offset_x * mm,  
-                    rightMargin=0 * mm, 
-                    topMargin=slip_offset_y * mm,  
-                    bottomMargin=0 * mm
+                    buffer_slip,
+                    pagesize=SLIP_PAGE_SIZE,
+                    leftMargin=slip_offset_x * mm,
+                    rightMargin=0 * mm,
+                    topMargin=(DATE_TOP_MM + slip_offset_y) * mm,
+                    bottomMargin=0 * mm,
                 )
                 story_slip = []
                 
                 styles = getSampleStyleSheet()
-                slip_cell_style = ParagraphStyle('SlipCellCustom', parent=styles['Normal'], fontName=JP_FONT_BOLD, fontSize=7.5, leading=9.5)
-                slip_cell_right = ParagraphStyle('SlipCellCustomR', parent=slip_cell_style, alignment=2)
+                slip_cell_style = ParagraphStyle(
+                    'SlipCellCustom',
+                    parent=styles['Normal'],
+                    fontName=JP_FONT_BOLD,
+                    fontSize=8.0,
+                    leading=10.0,
+                )
+                slip_cell_right = ParagraphStyle(
+                    'SlipCellCustomR',
+                    parent=slip_cell_style,
+                    alignment=2,
+                )
+                date_cell_center = ParagraphStyle(
+                    'SlipDateCenter',
+                    parent=styles['Normal'],
+                    fontName=JP_FONT_BOLD,
+                    fontSize=8.0,
+                    leading=10.0,
+                    alignment=1,
+                )
+
+                year_str = f"{target_nouhin_date.year:04d}"
+                month_str = f"{target_nouhin_date.month:02d}"
+                day_str = f"{target_nouhin_date.day:02d}"
+
+                # 日付エリア（0mm基準・左から135〜170mm帯）:
+                # 年: 135〜145mm (幅10mm), 空白: 145〜150mm (幅5mm),
+                # 月: 150〜155mm (幅5mm),  空白: 155〜165mm (幅10mm),
+                # 日: 165〜170mm (幅5mm)
+                date_col_widths = [135 * mm, 10 * mm, 5 * mm, 5 * mm, 10 * mm, 5 * mm]
                 
                 for (pub, vehicle), group in df_t2_flat.groupby(["出版社名", "配車区分"]):
                     items = group.to_dict(orient="records")
@@ -1393,7 +1429,36 @@ with tab2:
                     CHUNK_SIZE = 6
                     for i in range(0, len(items), CHUNK_SIZE):
                         chunk = items[i:i + CHUNK_SIZE]
-                        
+
+                        # 上部：納品日（上から28mm、数値のみ・中央揃え）
+                        date_row = [[
+                            Paragraph("", slip_cell_style),
+                            Paragraph(year_str, date_cell_center),
+                            Paragraph("", slip_cell_style),
+                            Paragraph(month_str, date_cell_center),
+                            Paragraph("", slip_cell_style),
+                            Paragraph(day_str, date_cell_center),
+                        ]]
+                        date_table = Table(date_row, colWidths=date_col_widths, rowHeights=[DATE_ROW_H_MM * mm])
+                        date_style_list = [
+                            ('VALIGN', (0, 0), (-1, -1), 'MIDDLE'),
+                            ('TOPPADDING', (0, 0), (-1, -1), 0.5),
+                            ('BOTTOMPADDING', (0, 0), (-1, -1), 0.5),
+                            ('LEFTPADDING', (0, 0), (-1, -1), 0),
+                            ('RIGHTPADDING', (0, 0), (-1, -1), 0),
+                        ]
+                        if is_test_mode:
+                            # 年(col 1), 月(col 3), 日(col 5) の3枠に赤枠を表示
+                            date_style_list.append(('BOX', (1, 0), (1, 0), 1, colors.red))
+                            date_style_list.append(('BOX', (3, 0), (3, 0), 1, colors.red))
+                            date_style_list.append(('BOX', (5, 0), (5, 0), 1, colors.red))
+                        date_table.setStyle(TableStyle(date_style_list))
+                        story_slip.append(date_table)
+
+                        if GAP_BEFORE_DETAIL_MM > 0:
+                            story_slip.append(Spacer(1, GAP_BEFORE_DETAIL_MM * mm))
+
+                        # 下部：明細6行×9列（上から42mm開始、2列目60mm・8列目16mm）
                         page_rows = []
                         for item in chunk:
                             isbn_val = item.get('ISBN', '')
@@ -1418,19 +1483,19 @@ with tab2:
                             empty_row = [Paragraph("", slip_cell_style) for _ in range(9)]
                             page_rows.append(empty_row)
                         
-                        col_widths = [19 * mm, 70 * mm, 15 * mm, 11 * mm, 15 * mm, 15 * mm, 8 * mm, 15 * mm, 7 * mm]
+                        col_widths = [19 * mm, 60 * mm, 15 * mm, 11 * mm, 15 * mm, 15 * mm, 8 * mm, 16 * mm, 7 * mm]
                         
                         slip_table = Table(page_rows, colWidths=col_widths, rowHeights=[10 * mm] * 6)
                         table_style_list = [
-                            ('VALIGN', (0,0), (-1,-1), 'MIDDLE'),
-                            ('TOPPADDING', (0,0), (-1,-1), 1),
-                            ('BOTTOMPADDING', (0,0), (-1,-1), 1),
-                            ('LEFTPADDING', (0,0), (-1,-1), 2),
-                            ('RIGHTPADDING', (0,0), (-1,-1), 2),
+                            ('VALIGN', (0, 0), (-1, -1), 'MIDDLE'),
+                            ('TOPPADDING', (0, 0), (-1, -1), 1),
+                            ('BOTTOMPADDING', (0, 0), (-1, -1), 1),
+                            ('LEFTPADDING', (0, 0), (-1, -1), 2),
+                            ('RIGHTPADDING', (0, 0), (-1, -1), 2),
                         ]
                         if is_test_mode:
-                            table_style_list.append(('BOX', (0,0), (-1,-1), 1, colors.red)) 
-                            table_style_list.append(('INNERGRID', (0,0), (-1,-1), 0.25, colors.lightgrey))
+                            table_style_list.append(('BOX', (0, 0), (-1, -1), 1, colors.red)) 
+                            table_style_list.append(('INNERGRID', (0, 0), (-1, -1), 0.25, colors.lightgrey))
                         
                         slip_table.setStyle(TableStyle(table_style_list))
                         story_slip.append(slip_table)
@@ -1440,9 +1505,9 @@ with tab2:
                 buffer_slip.seek(0)
                 
                 label_name = (
-                    f"📥 専用伝票PDFをダウンロード [A4テスト枠あり / X:{slip_offset_x:.1f}mm, Y:{slip_offset_y:.1f}mm]"
+                    f"📥 専用伝票PDFをダウンロード [182×130mm テスト枠あり / X:{slip_offset_x:.1f}mm, Y:{slip_offset_y:.1f}mm]"
                     if is_test_mode
-                    else f"📥 専用伝票PDFをダウンロード [A4本番枠なし / X:{slip_offset_x:.1f}mm, Y:{slip_offset_y:.1f}mm]"
+                    else f"📥 専用伝票PDFをダウンロード [182×130mm 本番枠なし / X:{slip_offset_x:.1f}mm, Y:{slip_offset_y:.1f}mm]"
                 )
                 st.download_button(
                     label=label_name,
