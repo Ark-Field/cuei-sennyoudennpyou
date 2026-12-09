@@ -53,6 +53,20 @@ def normalize_space(text):
 def is_same_publisher(val, target=FIXED_PUBLISHER):
     return normalize_space(val) == normalize_space(target)
 
+def match_isbn_exact(val, query_isbn):
+    """ISBNの完全一致判定（空白揺れを正規化）"""
+    q = normalize_space(query_isbn)
+    if not q:
+        return True
+    return normalize_space(val) == q
+
+def match_title_partial(val, query_title):
+    """書名の部分一致判定（空白揺れを正規化）"""
+    q = normalize_space(query_title)
+    if not q:
+        return True
+    return q in normalize_space(val)
+
 def get_current_month_range():
     today = date.today()
     first_day = today.replace(day=1)
@@ -285,8 +299,9 @@ def fetch_pocket_records(
     target_order_no=None,
     target_publisher=FIXED_PUBLISHER,
     target_nouku=None,
+    target_isbn=None,
+    target_title=None,
     date_field="field-52",
-    show_debug=False,
 ):
     url = f"{POCKET_BASE_URL}/api/apps/{APP_ID}/records"
     headers = {"X-At-Pocket-API-Key": POCKET_API_KEY, "Accept": "application/json"}
@@ -305,13 +320,18 @@ def fetch_pocket_records(
             query_parts.append(f'field-8 like "{search_word}"')
         if target_nouku and target_nouku != "すべて":
             query_parts.append(f'field-102 = "{target_nouku}"')
+        norm_isbn = normalize_space(target_isbn)
+        if norm_isbn:
+            query_parts.append(f'field-93 = "{norm_isbn}"')
+        norm_title = normalize_space(target_title)
+        if norm_title:
+            query_parts.append(f'field-13 like "{norm_title}"')
 
     query_str = " and ".join(query_parts)
 
     parsed_records = []
     limit = 500
     offset = 0
-    raw_total_fetched = 0
 
     try:
         while True:
@@ -329,8 +349,6 @@ def fetch_pocket_records(
             raw_items = result.get("records", result.get("Data", result.get("Records", [])))
             if not isinstance(raw_items, list) or len(raw_items) == 0:
                 break
-
-            raw_total_fetched += len(raw_items)
 
             for item in raw_items:
                 if not isinstance(item, dict):
@@ -356,16 +374,17 @@ def fetch_pocket_records(
                     if str(merged_body.get("field-102", "")).strip() != target_nouku:
                         continue
 
+                if not match_isbn_exact(merged_body.get("field-93", ""), target_isbn):
+                    continue
+
+                if not match_title_partial(merged_body.get("field-13", ""), target_title):
+                    continue
+
                 parsed_records.append(merged_body)
 
             if len(raw_items) < limit:
                 break
             offset += limit
-
-        if show_debug:
-            st.session_state["last_debug_info"] = (
-                f"query=`{query_str}` | API生取得={raw_total_fetched}件 | 抽出後={len(parsed_records)}件"
-            )
 
         return parsed_records
 
@@ -563,7 +582,14 @@ def get_changed_rows_df(edited_df, base_df):
 # ==========================================
 # 4. 初期データロード
 # ==========================================
-def reload_initial_data(start_date=None, end_date=None, target_nouku="すべて", date_field="field-52"):
+def reload_initial_data(
+    start_date=None,
+    end_date=None,
+    target_nouku="すべて",
+    target_isbn=None,
+    target_title=None,
+    date_field="field-52",
+):
     if start_date is None or end_date is None:
         start_date, end_date = get_current_month_range()
     records = fetch_pocket_records(
@@ -571,8 +597,9 @@ def reload_initial_data(start_date=None, end_date=None, target_nouku="すべて"
         end_date=end_date,
         target_publisher=FIXED_PUBLISHER,
         target_nouku=target_nouku,
+        target_isbn=target_isbn,
+        target_title=target_title,
         date_field=date_field,
-        show_debug=True,
     )
     st.session_state["api_records"] = records
     base_df = pd.DataFrame(build_flat_data(records))
@@ -721,8 +748,8 @@ def build_schedule_pdf_bytes(df_flat_target, target_mmdd_str, target_date_str):
     doc_sch = SimpleDocTemplate(
         buffer_sch,
         pagesize=landscape(A4),
-        rightMargin=9*mm,
-        leftMargin=9*mm,
+        rightMargin=8*mm,
+        leftMargin=8*mm,
         topMargin=14*mm,
         bottomMargin=14*mm
     )
@@ -739,8 +766,9 @@ def build_schedule_pdf_bytes(df_flat_target, target_mmdd_str, target_date_str):
     story_sch.append(Paragraph(f"納品管理帳 【納品日: {target_mmdd_str}（{target_date_str}）】", title_style))
     story_sch.append(Spacer(1, 4*mm))
 
+    # 納品日の次に「見本日」を追加し、「単価」は帳票に残す（全17列）
     header_labels = [
-        "納品日", "判型", "ISBN", "書名", "印回", "定価",
+        "納品日", "見本日", "判型", "ISBN", "書名", "印回", "定価",
         "印刷部数", "納品部数", "納品実績", "見本", "総部数",
         "単価", "預り在庫", "売上", "納品金額", "在庫金額"
     ]
@@ -776,9 +804,11 @@ def build_schedule_pdf_bytes(df_flat_target, target_mmdd_str, target_date_str):
             shukai_val = str(row.get("刷回", ""))
             inkai_str = f"{shusu_val}-{shukai_val}" if (shusu_val or shukai_val) else ""
             n_date_str = format_to_mmdd(row.get("納品日", ""))
+            m_date_str = format_to_mmdd(row.get("見本日", ""))
 
             table_data.append([
                 Paragraph(n_date_str, cell_bold_center),
+                Paragraph(m_date_str, cell_bold_center),
                 Paragraph(str(row.get('判型', '')), cell_bold_center),
                 Paragraph(str(row.get('ISBN', '')), cell_bold_center),
                 Paragraph(str(row.get('書名', '')), cell_bold_left),
@@ -798,10 +828,11 @@ def build_schedule_pdf_bytes(df_flat_target, target_mmdd_str, target_date_str):
 
         while row_count < 20:
             row_count += 1
-            table_data.append([Paragraph("", cell_bold_left) for _ in range(16)])
+            table_data.append([Paragraph("", cell_bold_left) for _ in range(17)])
 
         footer_row = [
             Paragraph("合計", cell_bold_center),
+            Paragraph("", cell_bold_left),
             Paragraph("", cell_bold_left),
             Paragraph("", cell_bold_left),
             Paragraph("", cell_bold_left),
@@ -821,9 +852,9 @@ def build_schedule_pdf_bytes(df_flat_target, target_mmdd_str, target_date_str):
         table_data.append(footer_row)
 
         col_widths = [
-            17*mm, 12*mm, 16*mm, 44*mm, 14*mm, 12*mm,
-            18*mm, 18*mm, 18*mm, 12*mm, 16*mm, 13*mm,
-            18*mm, 16*mm, 18*mm, 18*mm
+            16*mm, 16*mm, 11*mm, 15*mm, 41*mm, 13*mm, 11.5*mm,
+            16.5*mm, 16.5*mm, 16.5*mm, 11.5*mm, 15*mm, 12.5*mm,
+            16.5*mm, 15.5*mm, 16.5*mm, 16.5*mm
         ]
         row_heights = [7.5*mm] + [6.5*mm] * (len(table_data) - 1)
 
@@ -892,8 +923,9 @@ def build_schedule_xlsx_bytes(df_flat_target, target_mmdd_str, target_date_str):
         ws.cell(row=2, column=1, value=f"出版社: {pub}  /  配車区分: {v_label}").font = font_sub
         ws.row_dimensions[2].height = 19
 
+        # 納品日の次に「見本日」を追加し、「単価」は帳票に残す（全17列）
         headers = [
-            "納品日", "判型", "ISBN", "書名", "印回", "定価",
+            "納品日", "見本日", "判型", "ISBN", "書名", "印回", "定価",
             "印刷部数", "納品部数", "納品実績", "見本", "総部数",
             "単価", "預り在庫", "売上", "納品金額", "在庫金額"
         ]
@@ -935,9 +967,11 @@ def build_schedule_xlsx_bytes(df_flat_target, target_mmdd_str, target_date_str):
             shukai_val = str(row.get("刷回", ""))
             inkai_str = f"{shusu_val}-{shukai_val}" if (shusu_val or shukai_val) else ""
             n_date_str = format_to_mmdd(row.get("納品日", ""))
+            m_date_str = format_to_mmdd(row.get("見本日", ""))
 
             row_data = [
                 n_date_str,
+                m_date_str,
                 row.get("判型", ""),
                 row.get("ISBN", ""),
                 row.get("書名", ""),
@@ -959,11 +993,11 @@ def build_schedule_xlsx_bytes(df_flat_target, target_mmdd_str, target_date_str):
                 cell = ws.cell(row=current_row, column=col_idx, value=val)
                 cell.font = font_cell
                 cell.border = thin_border
-                if col_idx in [1, 2, 3, 5]:
+                if col_idx in [1, 2, 3, 4, 6]:
                     cell.alignment = align_center
-                elif col_idx == 4:
+                elif col_idx == 5:
                     cell.alignment = align_left
-                elif col_idx in [6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]:
+                elif col_idx in [7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]:
                     cell.alignment = align_right
                     cell.number_format = '#,##0'
             ws.row_dimensions[current_row].height = 20
@@ -971,14 +1005,14 @@ def build_schedule_xlsx_bytes(df_flat_target, target_mmdd_str, target_date_str):
 
         while row_count < 20:
             row_count += 1
-            for col_idx in range(1, 17):
+            for col_idx in range(1, 18):
                 cell = ws.cell(row=current_row, column=col_idx, value="")
                 cell.border = thin_border
             ws.row_dimensions[current_row].height = 20
             current_row += 1
 
         footer_data = [
-            "合計", "", "", "", "", "",
+            "合計", "", "", "", "", "", "",
             sum_print_qty,
             sum_delivery_qty,
             sum_actual_qty,
@@ -998,7 +1032,7 @@ def build_schedule_xlsx_bytes(df_flat_target, target_mmdd_str, target_date_str):
             cell.border = thin_border
             if col_idx == 1:
                 cell.alignment = align_center
-            elif col_idx in [7, 8, 9, 11, 14, 15]:
+            elif col_idx in [8, 9, 10, 12, 15, 16]:
                 cell.alignment = align_right
                 cell.number_format = '#,##0'
             else:
@@ -1007,7 +1041,7 @@ def build_schedule_xlsx_bytes(df_flat_target, target_mmdd_str, target_date_str):
         current_row += 2
         ws.cell(row=current_row, column=1, value="(株)中永製本所").font = font_corp
 
-        col_widths_list = [13, 10, 17, 36, 12, 11, 15, 15, 15, 11, 13, 11, 15, 15, 15, 15]
+        col_widths_list = [13, 13, 10, 17, 36, 12, 11, 15, 15, 15, 11, 13, 11, 15, 15, 15, 15]
         for i, w in enumerate(col_widths_list, start=1):
             ws.column_dimensions[get_column_letter(i)].width = w
 
@@ -1045,6 +1079,12 @@ with tab1:
             st.markdown("<br>", unsafe_allow_html=True)
             only_nyuhin = st.checkbox("💡 入品日ありのみ", value=False)
 
+        col_f1, col_f2 = st.columns([1.5, 2.5])
+        with col_f1:
+            search_isbn = st.text_input("🔢 ISBN検索（完全一致）", value="", placeholder="例: 9784000...", key="search_isbn_input")
+        with col_f2:
+            search_title = st.text_input("📚 書名検索（部分一致）", value="", placeholder="書名の一部を入力", key="search_title_input")
+
         t1_start = mmdd_to_date(t1_s_str) or default_start_date
         t1_end = mmdd_to_date(t1_e_str) or default_end_date
         
@@ -1054,18 +1094,21 @@ with tab1:
                     start_date=t1_start,
                     end_date=t1_end,
                     target_nouku=selected_nouku,
+                    target_isbn=search_isbn,
+                    target_title=search_title,
                     date_field=target_date_field,
                 )
             st.rerun()
-
-    if "last_debug_info" in st.session_state:
-        st.caption(f"🔎 {st.session_state['last_debug_info']}")
 
     df_flat_filtered = df_flat.copy()
     if not df_flat_filtered.empty:
         df_flat_filtered = df_flat_filtered[df_flat_filtered["出版社名"].apply(lambda v: is_same_publisher(v, FIXED_PUBLISHER))]
         if selected_nouku != "すべて":
             df_flat_filtered = df_flat_filtered[df_flat_filtered["納区"] == selected_nouku]
+        if normalize_space(search_isbn):
+            df_flat_filtered = df_flat_filtered[df_flat_filtered["ISBN"].apply(lambda v: match_isbn_exact(v, search_isbn))]
+        if normalize_space(search_title):
+            df_flat_filtered = df_flat_filtered[df_flat_filtered["書名"].apply(lambda v: match_title_partial(v, search_title))]
         if only_nyuhin:
             df_flat_filtered = df_flat_filtered[df_flat_filtered["入品日"].astype(str).str.strip() != ""]
 
@@ -1164,6 +1207,8 @@ with tab1:
                         start_date=t1_start,
                         end_date=t1_end,
                         target_nouku=selected_nouku,
+                        target_isbn=search_isbn,
+                        target_title=search_title,
                         date_field=target_date_field,
                     )
                     st.rerun()
@@ -1279,7 +1324,14 @@ with tab2:
                 
                 if success_count > 0:
                     st.success(f"✅ 変更があった {len(changed_t2)} 行（{success_count} 件のレコード）をDBへ正常に書き戻しました！")
-                    reload_initial_data()
+                    reload_initial_data(
+                        start_date=t1_start,
+                        end_date=t1_end,
+                        target_nouku=selected_nouku,
+                        target_isbn=search_isbn,
+                        target_title=search_title,
+                        date_field=target_date_field,
+                    )
                     st.rerun()
 
         df_t2_flat = sync_total_delivered(edited_t2_df)
