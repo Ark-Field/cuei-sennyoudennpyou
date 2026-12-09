@@ -1328,7 +1328,7 @@ with tab2:
             with col_adj1:
                 slip_offset_x = st.number_input(
                     "↔ 左右位置微調整 (mm) [+で右 / -で左]",
-                    value=0.0,
+                    value=4.0,
                     step=0.5,
                     format="%.1f",
                     key="slip_offset_x_mm"
@@ -1336,7 +1336,7 @@ with tab2:
             with col_adj2:
                 slip_offset_y = st.number_input(
                     "↕ 上下位置微調整 (mm) [+で下 / -で上]",
-                    value=0.0,
+                    value=-1.0,
                     step=0.5,
                     format="%.1f",
                     key="slip_offset_y_mm"
@@ -1379,7 +1379,7 @@ with tab2:
                 SLIP_PAGE_SIZE = (182 * mm, 130 * mm)
                 LEFT_MARGIN_MM = 10.0
                 RIGHT_MARGIN_MM = 7.0
-                DATE_TOP_MM = 28.0
+                DATE_TOP_MM = 27.0
                 DATE_ROW_H_MM = 6.5
                 DETAIL_TOP_MM = 42.0
                 GAP_BEFORE_DETAIL_MM = max(0.0, DETAIL_TOP_MM - (DATE_TOP_MM + DATE_ROW_H_MM))
