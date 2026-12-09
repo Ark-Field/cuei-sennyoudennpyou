@@ -1373,9 +1373,12 @@ with tab2:
                 buffer_slip = io.BytesIO()
 
                 # 用紙サイズ: 182mm × 130mm（0mmベース + 微調整オフセット）
-                # 納品日ヘッダー上端: 用紙上から 28.0mm
+                # 左余白: 10mm、右余白: 7mm（明細テーブル幅 165mm + 余白 17mm = 182mm）
+                # 納品日ヘッダー上端: 用紙上から 28.0mm（用紙左端 0mm 基準）
                 # 明細1行目開始位置: 用紙上から 42.0mm（28.0mm + 6.5mm[日付行高] + 7.5mm[間隔] = 42.0mm）
                 SLIP_PAGE_SIZE = (182 * mm, 130 * mm)
+                LEFT_MARGIN_MM = 10.0
+                RIGHT_MARGIN_MM = 7.0
                 DATE_TOP_MM = 28.0
                 DATE_ROW_H_MM = 6.5
                 DETAIL_TOP_MM = 42.0
@@ -1384,8 +1387,8 @@ with tab2:
                 doc_slip = SimpleDocTemplate(
                     buffer_slip,
                     pagesize=SLIP_PAGE_SIZE,
-                    leftMargin=slip_offset_x * mm,
-                    rightMargin=0 * mm,
+                    leftMargin=(LEFT_MARGIN_MM + slip_offset_x) * mm,
+                    rightMargin=RIGHT_MARGIN_MM * mm,
                     topMargin=(DATE_TOP_MM + slip_offset_y) * mm,
                     bottomMargin=0 * mm,
                 )
@@ -1417,11 +1420,19 @@ with tab2:
                 month_str = f"{target_nouhin_date.month:02d}"
                 day_str = f"{target_nouhin_date.day:02d}"
 
-                # 日付エリア（0mm基準・左から135〜170mm帯）:
+                # 日付エリア（用紙左端 0mm 基準なので、左余白 LEFT_MARGIN_MM を差し引いた幅で配置）:
+                # 0〜135mm: 135 - 10 = 125mm
                 # 年: 135〜145mm (幅10mm), 空白: 145〜150mm (幅5mm),
                 # 月: 150〜155mm (幅5mm),  空白: 155〜165mm (幅10mm),
                 # 日: 165〜170mm (幅5mm)
-                date_col_widths = [135 * mm, 10 * mm, 5 * mm, 5 * mm, 10 * mm, 5 * mm]
+                date_col_widths = [
+                    (135.0 - LEFT_MARGIN_MM) * mm,
+                    10 * mm,
+                    5 * mm,
+                    5 * mm,
+                    10 * mm,
+                    5 * mm,
+                ]
                 
                 for (pub, vehicle), group in df_t2_flat.groupby(["出版社名", "配車区分"]):
                     items = group.to_dict(orient="records")
@@ -1458,7 +1469,7 @@ with tab2:
                         if GAP_BEFORE_DETAIL_MM > 0:
                             story_slip.append(Spacer(1, GAP_BEFORE_DETAIL_MM * mm))
 
-                        # 下部：明細6行×9列（上から42mm開始、2列目60mm・8列目16mm）
+                        # 下部：明細6行×9列（上から42mm開始、左余白10mm、列幅[16,60,16,11,16,15,8,16,9]mm）
                         page_rows = []
                         for item in chunk:
                             isbn_val = item.get('ISBN', '')
@@ -1483,7 +1494,7 @@ with tab2:
                             empty_row = [Paragraph("", slip_cell_style) for _ in range(9)]
                             page_rows.append(empty_row)
                         
-                        col_widths = [19 * mm, 60 * mm, 15 * mm, 11 * mm, 15 * mm, 15 * mm, 8 * mm, 16 * mm, 7 * mm]
+                        col_widths = [16 * mm, 60 * mm, 16 * mm, 11 * mm, 16 * mm, 15 * mm, 8 * mm, 16 * mm, 9 * mm]
                         
                         slip_table = Table(page_rows, colWidths=col_widths, rowHeights=[10 * mm] * 6)
                         table_style_list = [
